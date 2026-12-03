@@ -67,6 +67,7 @@ jobs:
       # clean install, update with orphan removal and remembered choices, downgrade guard, damaged setup files, a locked file rolled
       # back, repair, destination rules, the single-file wrapper's options and exit codes, and uninstall that keeps what is not ours.
       - name: Installer life cycle (hard gate)
+        timeout-minutes: 15
         shell: pwsh
         run: .\scripts\test-installer.ps1 -Setup "dist\installer\kinoz-Setup-${{ env.APP_VERSION }}.exe"
 

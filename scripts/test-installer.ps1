@@ -20,10 +20,21 @@ $uninstKey = "$regRoot\Software\Microsoft\Windows\CurrentVersion\Uninstall\kinoz
 $fails = New-Object System.Collections.ArrayList
 $n = 0
 function Check($ok, $what) { $script:n++; if ($ok) { "  ok   $what" } else { "  FAIL $what"; [void]$fails.Add($what) } }
+# Runs a program and waits for it, but never forever: a hang is a failure with the setup log attached, not a stuck build.
+function RunProc($file, $argList, [int]$limit = 180, $style = 'Hidden') {
+    $p = Start-Process -FilePath $file -ArgumentList $argList -PassThru -WindowStyle $style
+    if (-not $p.WaitForExit($limit * 1000)) {
+        "  HANG  $(Split-Path -Leaf $file) did not finish in $limit s; its setup log:"
+        Get-Content (Join-Path $testTmp 'kinoz-setup.log') -Tail 40 -ErrorAction SilentlyContinue | ForEach-Object { "        $_" }
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        throw "$(Split-Path -Leaf $file) hung"
+    }
+    return $p
+}
 function Setup([string[]]$a) {
     $rf = Join-Path $Work 'result.json'
     Remove-Item $rf -ErrorAction SilentlyContinue
-    $p = Start-Process -FilePath $exe -ArgumentList (@('--installer', '--silent', '--test-root', $name, '--result-file', "`"$rf`"") + $a) -PassThru -Wait -WindowStyle Hidden
+    $p = RunProc $exe (@('--installer', '--silent', '--test-root', $name, '--result-file', "`"$rf`"") + $a)
     $r = $null; if (Test-Path $rf) { $r = Get-Content $rf -Raw | ConvertFrom-Json }
     return [pscustomobject]@{ Code = $p.ExitCode; Result = $r }
 }
@@ -120,7 +131,7 @@ try {
     # 6. repair: the Doctor puts back a missing shortcut
     "repair"
     Remove-Item "$testTmp\shortcuts\kinoz.lnk" -Force
-    $p = Start-Process -FilePath $exe -ArgumentList @('--doctor', '--silent', '--test-root', $name, '--payload', "`"$payload`"") -PassThru -Wait -WindowStyle Hidden
+    $p = RunProc $exe @('--doctor', '--silent', '--test-root', $name, '--payload', "`"$payload`"")
     Check (Test-Path "$testTmp\shortcuts\kinoz.lnk") "the Start Menu shortcut was recreated"
 
     # 7. destination rules
@@ -171,16 +182,16 @@ try {
         Remove-Item $uninstKey -Recurse -Force -ErrorAction SilentlyContinue
         $wdest = Join-Path $Work 'wrapped\kinoz'
         $before = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'is-*' -ErrorAction SilentlyContinue).Count
-        $p = Start-Process -FilePath $Setup -ArgumentList @('/SILENT', "/DIR=`"$wdest`"", '/NOLAUNCH=1', "/TESTROOT=$name") -PassThru -Wait
+        $p = RunProc $Setup @('/SILENT', "/DIR=`"$wdest`"", '/NOLAUNCH=1', "/TESTROOT=$name") 240 'Normal'
         Check ($p.ExitCode -eq 0) "Setup.exe /SILENT exit code 0 (got $($p.ExitCode))"
         Check (Test-Path "$wdest\kinoz.exe") "Setup.exe installed into /DIR"
         Check ((Get-ItemProperty $uninstKey -ErrorAction SilentlyContinue).DisplayVersion -eq $ver) "Setup.exe wrote the Apps entry (test registry)"
         for ($i = 0; $i -lt 40; $i++) { $after = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'is-*' -ErrorAction SilentlyContinue).Count; if ($after -le $before) { break }; Start-Sleep -Milliseconds 250 }
         Check ($after -le $before) "a successful Setup.exe left no temp folders behind"
         Set-ItemProperty $uninstKey -Name DisplayVersion -Value '99.0.0'
-        $p = Start-Process -FilePath $Setup -ArgumentList @('/SILENT', "/DIR=`"$wdest`"", '/NOLAUNCH=1', "/TESTROOT=$name") -PassThru -Wait
+        $p = RunProc $Setup @('/SILENT', "/DIR=`"$wdest`"", '/NOLAUNCH=1', "/TESTROOT=$name") 240 'Normal'
         Check ($p.ExitCode -eq 3) "Setup.exe passes on exit code 3 for a newer install (got $($p.ExitCode))"
-        $p = Start-Process -FilePath $Setup -ArgumentList @('/SILENT', "/DIR=`"$wdest`"", '/NOLAUNCH=1', '/ALLOWDOWNGRADE=1', "/TESTROOT=$name") -PassThru -Wait
+        $p = RunProc $Setup @('/SILENT', "/DIR=`"$wdest`"", '/NOLAUNCH=1', '/ALLOWDOWNGRADE=1', "/TESTROOT=$name") 240 'Normal'
         Check ($p.ExitCode -eq 0) "Setup.exe /ALLOWDOWNGRADE=1 works (got $($p.ExitCode))"
         $r = Setup @('--uninstall', '--dest', "`"$wdest`"")
         Check ($r.Code -eq 0 -and (WaitGone "$wdest\kinoz.exe")) "the wrapped install can be uninstalled"
