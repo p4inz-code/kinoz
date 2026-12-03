@@ -21,11 +21,16 @@ $fails = New-Object System.Collections.ArrayList
 $n = 0
 function Check($ok, $what) { $script:n++; if ($ok) { "  ok   $what" } else { "  FAIL $what"; [void]$fails.Add($what) } }
 # Runs a program and waits for it, but never forever: a hang is a failure with the setup log attached, not a stuck build.
-function RunProc($file, $argList, [int]$limit = 180, $style = 'Hidden') {
+function RunProc($file, $argList, [int]$limit = 60, $style = 'Hidden') {
     $p = Start-Process -FilePath $file -ArgumentList $argList -PassThru -WindowStyle $style
     if (-not $p.WaitForExit($limit * 1000)) {
-        "  HANG  $(Split-Path -Leaf $file) did not finish in $limit s; its setup log:"
-        Get-Content (Join-Path $testTmp 'kinoz-setup.log') -Tail 40 -ErrorAction SilentlyContinue | ForEach-Object { "        $_" }
+        Write-Host "  HANG  $(Split-Path -Leaf $file) did not finish in $limit s"
+        $p.Refresh()
+        Write-Host "        window title: '$($p.MainWindowTitle)', responding: $($p.Responding), cpu: $($p.TotalProcessorTime), threads: $($p.Threads.Count)"
+        try { $m = @($p.Modules | ForEach-Object { $_.ModuleName }); Write-Host "        $($m.Count) modules, last: $(($m | Select-Object -Last 12) -join ', ')" } catch { Write-Host "        modules: $_" }
+        Write-Host "        its setup log:"
+        Get-Content (Join-Path $testTmp 'kinoz-setup.log') -Tail 40 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "        $_" }
+        Get-ChildItem $testTmp -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "        in test folder: $($_.Name)" }
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
         throw "$(Split-Path -Leaf $file) hung"
     }
