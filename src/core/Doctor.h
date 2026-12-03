@@ -14,6 +14,10 @@ struct Check { QString name, detail; int state = 0; bool fixable = false; QStrin
 
 // basics: also check that the data folder is writable and how much disk is free (the Windows window does that itself).
 QVector<Check> runCore(const QString& dataDir, bool network, bool engine, bool basics);
+// "Logic check": proves on this machine that the main features behave (play, pause, seek, volume, mute and its memory, speed, shuffle,
+// repeat, next and previous, skip). It starts a second, invisible kinoz with a throwaway data folder and two generated sound files
+// (silent, off-screen, your real settings are never touched) and turns its self-test report into checks. About 25 seconds.
+QVector<Check> runLogicCheck(const QString& exePath = {}, int timeoutMs = 120000);
 void applyCoreFix(const QString& fixId, const QString& dataDir);       // fixId as returned in Check::fix
 QString textReport(const QVector<Check>& checks);                       // one line per check, with a summary line
 int runTextMode(const QStringList& args);                               // `kinoz --doctor[-text] [--fix]`; returns the process exit code

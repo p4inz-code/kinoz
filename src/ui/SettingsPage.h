@@ -39,6 +39,7 @@ private:
     struct Row { QString key, title, desc; QWidget* w = nullptr; };
     void addSwitch(Page p, const QString& key, bool def, const QString& title, const QString& desc);
     void addSeg(Page p, const QString& key, const QStringList& labels, const QVector<double>& values, double def, const QString& title, const QString& desc);
+    QString muteNote() const;                  // the one-line status under "Remember mute"
     void buildShortcuts();
     void rebuildKeyRows();                     // the list on the Shortcuts page, from m_keys
     void startCapture(const QString& action);
@@ -73,6 +74,8 @@ private:
     TextButton* m_copyDiag = nullptr;
     TextButton* m_updBtn = nullptr;
     TextButton* m_skipVer = nullptr;
+    TextButton* m_repairBtn = nullptr;
+    TextButton* m_histBtn = nullptr;
     Segmented* m_updMode = nullptr;
     QTextBrowser* m_legal = nullptr;
     QString m_updStatus;

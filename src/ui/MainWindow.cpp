@@ -26,6 +26,7 @@
 #include "ui/SettingsPage.h"
 #include "core/Log.h"
 #include "core/Doctor.h"
+#include "core/SafeMode.h"
 #include "core/PathInput.h"
 #include "library/FolderCounts.h"
 #include "library/FolderScan.h"
@@ -46,6 +47,8 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QTemporaryDir>
+#include <QDirIterator>
 #include <QDragEnterEvent>
 #include <QFile>
 #include <QFileInfo>
@@ -145,7 +148,7 @@ MainWindow::MainWindow(JsonStore* settings, JsonStore* resume) : QWidget(nullptr
     wireController();
 
     m_sidebarOpen = false;                                  // the library sidebar is closed every time kinoz starts (Tab or the top-left button opens it)
-    m_sidebarW = qBound(260, int(m_set->num("sidebarW", 320)), 480);
+    m_sidebarW = 320;
     m_sideT = m_sidebarOpen ? 1.0 : 0.0;
     m_sideAnim.setEasingCurve(Theme::easeMac());
     connect(&m_sideAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) { m_sideT = v.toReal(); layoutAll(); });
@@ -183,6 +186,9 @@ MainWindow::MainWindow(JsonStore* settings, JsonStore* resume) : QWidget(nullptr
     connect(&m_stateTimer, &QTimer::timeout, this, [this] { m_bar->setPosition(m_mpv->position(), m_mpv->duration()); });
     m_stateTimer.start();
     m_geoTimer.setSingleShot(true);
+    m_logicTimer.setInterval(2000);
+    connect(&m_logicTimer, &QTimer::timeout, this, [this] { if (!m_selfTest && !m_shots) logicTick(); });
+    m_logicTimer.start();
     m_geoTimer.setInterval(500);
     connect(&m_geoTimer, &QTimer::timeout, this, &MainWindow::saveGeometryNow);
     qApp->installEventFilter(this);
@@ -191,9 +197,14 @@ MainWindow::MainWindow(JsonStore* settings, JsonStore* resume) : QWidget(nullptr
     connect(m_mpv, &MpvPlayer::ready, this, [this] {
         m_mpv->setVolume(m_set->num("volume", 80));
         Log::info("engine", QStringLiteral("libmpv %1 ready").arg(m_mpv->getProp("mpv-version").toString()));
-        if (m_set->flag("rememberMute", true) && m_set->flag("muted", false)) m_mpv->setMute(true);   // the last session ended muted
+        const bool wantMute = m_set->flag("rememberMute", true) && m_set->flag("muted", false);
+        Log::info("mute", QStringLiteral("start: remember=%1 saved=%2%3").arg(m_set->flag("rememberMute", true) ? "on" : "off").arg(m_set->flag("muted", false) ? "muted" : "not muted")
+                              .arg(m_set->flag("forgetOnExit", false) ? " (Clean identity on close is on: it is forgotten at every close)" : ""));
+        if (wantMute) m_mpv->setMute(true);                                       // the last session ended muted
         m_muteRestored = true;
+        m_muteVerify = wantMute;                                                  // the engine can reset it while the first file loads: look again then
         refreshChrome();
+        QTimer::singleShot(2500, this, [this] { checkSetupResult(); });
         if (!m_pendingOpen.isEmpty()) { const auto p = m_pendingOpen; m_pendingOpen.clear(); m_ctl->open(p); }
         else if (m_handoff.valid()) restoreHandoff();
     });
@@ -348,8 +359,15 @@ void MainWindow::wireController() {
     connect(m_mpv, &MpvPlayer::muteChanged, this, [this](bool on) {
         // Remember the mute state for the next start. Not before the saved state has been applied (the engine
         // reports "not muted" once at startup), and Clean identity clears it again.
-        if (m_muteRestored && m_set->flag("rememberMute", true)) { if (on) m_set->set("muted", true); else m_set->remove("muted"); }
+        if (m_muteRestored && m_set->flag("rememberMute", true)) {
+            if (on) m_set->set("muted", true); else m_set->remove("muted");
+            m_set->flush();                                                       // a rare, tiny write: never lost to a crash or a killed process
+            Log::info("mute", QStringLiteral("changed to %1 and saved").arg(on ? "muted" : "not muted"));
+        }
         refreshChrome();
+    });
+    connect(m_ctl, &PlayerController::pathChanged, this, [this] {
+        if (m_muteVerify && m_ctl->hasMedia()) { m_muteVerify = false; QTimer::singleShot(900, this, [this] { verifyMute("after the first file loaded"); }); }
     });
     connect(m_mpv, &MpvPlayer::speedChanged, this, [this](double) { refreshChrome(); });
     connect(m_mpv, &MpvPlayer::metadataChanged, this, &MainWindow::refreshChrome);
@@ -760,6 +778,20 @@ void MainWindow::doAction(const QString& id) {
     else if (id == "skipfwd") seek(qBound(1, int(m_set->num("skipStep", 10)), 600));
     else if (id == "skipback") seek(-qBound(1, int(m_set->num("skipStep", 10)), 600));
     else if (id == "volup" || id == "voldown") { if (!m_ctl->hasMedia() || (m_ctl->kind() != MediaKind::Image && m_ctl->kind() != MediaKind::Gif)) m_ctl->volumeStep(id == "volup" ? 1 : -1); }   // pictures have no sound
+    else if (id == "logiccheck") {
+        notify(tr("Running the logic check: about 25 seconds, nothing is shown or played."));
+        QThread* t = QThread::create([this] {
+            const auto res = Doctor::runLogicCheck();
+            const QString rep = Doctor::textReport(res);
+            int bad = 0; for (const auto& c : res) bad += c.state == 2;
+            QMetaObject::invokeMethod(this, [this, rep, bad] {
+                QGuiApplication::clipboard()->setText(QStringLiteral("kinoz ") + QStringLiteral(APP_VERSION) + QStringLiteral(" logic check\n\n") + rep);
+                notify(bad ? tr("Logic check: %1 problem(s). The report is copied.").arg(bad) : tr("Logic check passed. The report is copied."), bad > 0);
+            }, Qt::QueuedConnection);
+        });
+        connect(t, &QThread::finished, t, &QObject::deleteLater);
+        t->start();
+    }
     else if (id == "healthcheck") {
         const QString rep = Doctor::textReport(Doctor::runCore(Paths::dataDir(), true, false, true));
         QGuiApplication::clipboard()->setText(QStringLiteral("kinoz ") + QStringLiteral(APP_VERSION) + QStringLiteral(" health check\n\n") + rep);
@@ -1059,7 +1091,11 @@ void MainWindow::applySetting(const QString& key) {
         m_thumbs->setPrivate(on); m_counts->setPrivate(on); m_top->setPrivate(on);
         notify(on ? tr("Private mode is on: nothing you play is remembered") : tr("Private mode is off: history is saved again"));
     }
-    else if (key == "rememberMute") { if (m_set->flag("rememberMute", true) && m_mpv->muted()) m_set->set("muted", true); else m_set->remove("muted"); }
+    else if (key == "rememberMute") {
+        if (m_set->flag("rememberMute", true) && m_mpv->muted()) m_set->set("muted", true); else m_set->remove("muted");
+        m_set->flush();
+        Log::info("mute", QStringLiteral("Remember mute switched %1").arg(m_set->flag("rememberMute", true) ? "on" : "off"));
+    }
     else if (key == "skipStep") refreshChrome();
     else if (key == "slideshow") restartSlideshow();
     else if (key == "normalize") m_ctl->applyEq();
@@ -1202,6 +1238,53 @@ void MainWindow::wipeLogs() {
     for (const QFileInfo& f : QDir(Paths::logsDir()).entryInfoList(QDir::Files)) if (f.fileName() != QLatin1String("app.log")) QFile::remove(f.absoluteFilePath());
 }
 
+// Cheap and quiet: a few comparisons every two seconds. When the state disagrees with itself the log says so once per run.
+void MainWindow::logicTick() {
+    if (!m_mpv->isReady()) return;
+    auto once = [this](const char* id, const QString& msg) { if (m_logicSeen.contains(QString::fromLatin1(id))) return; m_logicSeen.insert(QString::fromLatin1(id)); Log::warn("logic", msg); };
+    const bool wantMute = m_set->flag("rememberMute", true) && m_set->flag("muted", false);
+    if (m_muteRestored && wantMute != m_mpv->muted() && m_set->flag("rememberMute", true))
+        once("mute-mismatch", QStringLiteral("saved mute (%1) and engine mute (%2) disagree").arg(wantMute ? "muted" : "not muted", m_mpv->muted() ? "muted" : "not muted"));
+    const double v = m_mpv->volume();
+    if (v < -0.5 || v > 130.5) once("volume-range", QStringLiteral("volume %1 is outside 0..130").arg(v));
+    if (m_ctl->hasMedia() && m_mpv->duration() > 1 && m_mpv->position() > m_mpv->duration() + 2) once("position-beyond", QStringLiteral("position %1 s is beyond the duration %2 s").arg(m_mpv->position()).arg(m_mpv->duration()));
+}
+
+// A setup can only talk to the user through its exit code and a small file; this reads it once and explains a failed update in the app.
+void MainWindow::checkSetupResult() {
+#ifdef Q_OS_WIN
+    // Leftovers of an update that could not replace a file while it was in use (.kz-old), a half-copied stage, partial downloads.
+    const QString app = QCoreApplication::applicationDirPath();
+    if (QFile::exists(app + "/manifest.json")) {                                    // only inside a real install
+        QDir(app + "/.kz-stage").removeRecursively();
+        QDirIterator it(app, {QStringLiteral("*.kz-old")}, QDir::Files, QDirIterator::Subdirectories);
+        int n = 0;
+        while (it.hasNext()) { it.next(); if (QFile::remove(it.filePath())) ++n; }
+        if (n) Log::info("setup", QStringLiteral("removed %1 leftover file(s) from an earlier update").arg(n));
+    }
+#endif
+    QFile f(Paths::tmpDir() + QStringLiteral("/setup-result.json"));
+    if (!f.open(QIODevice::ReadOnly)) return;
+    const QJsonObject r = QJsonDocument::fromJson(f.readAll()).object();
+    f.close();
+    const double at = r.value("at").toDouble();
+    if (at <= 0 || at == m_set->num("setupResultAt", 0)) return;                    // already told
+    m_set->set("setupResultAt", at);
+    const QString ver = r.value("version").toString();
+    if (r.value("ok").toBool(true)) { Log::info("setup", QStringLiteral("last setup (%1) finished fine").arg(ver)); return; }
+    const QString why = r.value("error").toString();
+    Log::warn("setup", QStringLiteral("last setup (%1) failed: %2").arg(ver, why));
+    notify(tr("The last update to %1 didn't finish: %2 You are still on %3, and nothing was lost.").arg(ver, why.endsWith('.') ? why : why + QLatin1Char('.'), QStringLiteral(APP_VERSION)), true);
+}
+
+void MainWindow::verifyMute(const char* why) {
+    const bool want = m_set->flag("rememberMute", true) && m_set->flag("muted", false);
+    if (want && !m_mpv->muted()) {
+        Log::warn("mute", QStringLiteral("saved mute was not in effect %1; applying it again").arg(QString::fromLatin1(why)));
+        m_mpv->setMute(true);
+    } else Log::info("mute", QStringLiteral("check %1: saved=%2, engine=%3").arg(QString::fromLatin1(why), want ? "muted" : "not muted", m_mpv->muted() ? "muted" : "not muted"));
+}
+
 // Like Tor's "new identity": forgets what you played and where you looked. Your folders, settings, playlists and saved frames stay.
 void MainWindow::cleanIdentity(bool announce) {
     m_ctl->clearRecent();
@@ -1211,6 +1294,7 @@ void MainWindow::cleanIdentity(bool announce) {
     m_side->clearMusicIndex();
     wipeLogs();
     m_set->remove("lastFolder");
+    if (m_set->has("muted")) Log::info("mute", QStringLiteral("saved mute cleared by Clean identity"));
     m_set->remove("muted");                                                       // a remembered mute is part of "what you did last time"
     Handoff::erase(m_set);
     m_set->remove("recentFolders"); m_set->remove("pickerLast"); m_counts->clear();                  // which folders you played is history too
@@ -2157,6 +2241,64 @@ void MainWindow::runSelfTest() {
     }, [this] { return m_ctl->path().endsWith(QLatin1String("a.wav")) && m_ctl->settled(); }, 1200);
     S("gapless: the second song takes over by itself, with no new load", [this] { m_selfLoads = m_ctl->loadCount(); m_mpv->seek(1.5, true); },
       [this] { const bool ok = m_ctl->path().endsWith(QLatin1String("b.wav")) && m_ctl->gaplessSwitches() > int(m_selfPos) && m_ctl->loadCount() == m_selfLoads; if (ok) QDir(Paths::tmpDir() + QStringLiteral("/gaptest")).removeRecursively(); return ok; }, 3500);
+    // `--selftest --lite` is the "logic check" of the Doctor: only the first, feature-level steps (play to skip), about 25 seconds.
+    const bool lite = QCoreApplication::arguments().contains(QStringLiteral("--lite"));
+    if (lite) {
+        int cut = -1;
+        for (int i = 0; i < steps->size(); ++i) if ((*steps)[i].name == QLatin1String("skip back uses your step")) cut = i;
+        if (cut >= 0) steps->resize(cut + 1);
+    }
+    if (!lite) {
+        S("mute reaches the disk at once", [this] { doAction("mute"); },
+          [this] { QFile f(Paths::dataDir() + QStringLiteral("/settings.json")); return f.open(QIODevice::ReadOnly) && QJsonDocument::fromJson(f.readAll()).object().value("muted").toBool() && m_mpv->muted(); }, 600);
+        S("unmute reaches the disk at once", [this] { doAction("mute"); },
+          [this] { QFile f(Paths::dataDir() + QStringLiteral("/settings.json")); return f.open(QIODevice::ReadOnly) && !QJsonDocument::fromJson(f.readAll()).object().contains("muted") && !m_mpv->muted(); }, 600);
+        S("logic watchdog: a disagreement is reported once, not every two seconds", [this] {
+            m_set->set("rememberMute", true); m_set->set("muted", true);                  // saved: muted, engine: not muted
+            m_logicSeen.clear(); logicTick(); m_selfPos = m_logicSeen.size(); logicTick(); logicTick();
+        }, [this] { const bool ok = m_logicSeen.contains(QStringLiteral("mute-mismatch")) && m_logicSeen.size() == int(m_selfPos) && m_selfPos >= 1; m_set->remove("muted"); return ok; }, 50);
+        S("doctor: setting conflicts and stale data are found, explained and fixed", [this] {
+            QTemporaryDir td; QJsonObject o;
+            o["rememberMute"] = true; o["forgetOnExit"] = true; o["volume"] = 1; o["lastUpdateCheck"] = double(QDateTime::currentSecsSinceEpoch() + 90 * 86400);
+            o["decode"] = 2; o["glass"] = false; o["fsSafe"] = true; o["crashStreak"] = 0; o["skippedVersion"] = "0.0.1";
+            o["recentFolders"] = QJsonArray{QJsonObject{{"p", QDir::tempPath() + "/kinoz-no-such-folder"}}};
+            { QFile f(td.path() + "/settings.json"); f.open(QIODevice::WriteOnly); f.write(QJsonDocument(o).toJson()); }
+            auto find = [](const QVector<Doctor::Check>& v, const QString& name) { for (const auto& c : v) if (c.name == name) return c; return Doctor::Check{}; };
+            const auto a = Doctor::runCore(td.path(), false, false, false);
+            const bool found = find(a, tr("Remember mute")).state == 1 && !find(a, tr("Remember mute")).fixable
+                            && find(a, tr("Volume")).fix == QLatin1String("setVolume") && find(a, tr("Update clock")).fix == QLatin1String("clearClock")
+                            && find(a, tr("Safe mode")).fix == QLatin1String("restoreNormal") && find(a, tr("Skipped version")).fix == QLatin1String("clearSkipped")
+                            && find(a, tr("Saved folders")).fix == QLatin1String("dropMissingFolders") && find(a, tr("Saving")).state == 0;
+            for (const auto& c : a) if (c.state > 0 && c.fixable) Doctor::applyCoreFix(c.fix, td.path());
+            const auto b = Doctor::runCore(td.path(), false, false, false);
+            bool clean = true; for (const auto& c : b) if (c.state > 0 && c.fixable) clean = false;
+            QFile f(td.path() + "/settings.json"); f.open(QIODevice::ReadOnly);
+            const QJsonObject r = QJsonDocument::fromJson(f.readAll()).object();
+            m_selfOk = found && clean && r.value("volume").toInt() == 70 && r.value("glass").toBool() && r.value("decode").toInt() == 0 && !r.contains("skippedVersion") && r.value("recentFolders").toArray().isEmpty();
+        }, [this] { return m_selfOk; }, 50);
+        S("safe mode: rescue after two crashes, normal settings back after three clean runs", [this] {
+            QTemporaryDir td; JsonStore js(td.path() + "/s.json");
+            js.set("decode", 1); js.set("glass", true); js.set("fsSafe", false);
+            const bool a = !SafeMode::onStart(&js, true);                                        // first crash: still normal
+            const bool b = SafeMode::onStart(&js, true) && js.num("decode") == 2 && !js.flag("glass", true) && js.flag("fsSafe");
+            const bool c = !SafeMode::onStart(&js, false) && !SafeMode::onStart(&js, false) && js.num("decode") == 2;       // two clean runs: still safe
+            const bool d = !SafeMode::onStart(&js, false) && js.num("decode") == 1 && js.flag("glass", false) && !js.flag("fsSafe", true) && !js.has("safeActive");
+            m_selfOk = a && b && c && d;
+        }, [this] { return m_selfOk; }, 50);
+        S("a failed setup is explained once", [this] {
+            const double at = double(QDateTime::currentSecsSinceEpoch() + 5);
+            QDir().mkpath(Paths::tmpDir());
+            QFile f(Paths::tmpDir() + QStringLiteral("/setup-result.json")); f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+            f.write(QJsonDocument(QJsonObject{{"ok", false}, {"error", "A copied file did not match."}, {"version", "9.9.9"}, {"at", at}}).toJson(QJsonDocument::Compact)); f.close();
+            m_set->remove("setupResultAt");
+            checkSetupResult();
+            m_selfOk = m_set->num("setupResultAt") == at;
+            checkSetupResult();                                                                  // the second look must stay quiet (same stamp)
+            f.remove(); m_set->remove("setupResultAt");
+        }, [this] { return m_selfOk; }, 50);
+        S("updater: only plain version numbers go into a download address", [] {},
+          [] { return Updater::validVersion("0.5.0") && Updater::validVersion("12.30.4") && !Updater::validVersion("0.5") && !Updater::validVersion("v0.5.0") && !Updater::validVersion("0.5.0/../x") && !Updater::validVersion("0.5.0?x=1") && !Updater::validVersion(QString()); }, 20);
+    }
     auto idx = std::make_shared<int>(0);
     auto fails = std::make_shared<int>(0);
     auto tick = std::make_shared<std::function<void()>>();

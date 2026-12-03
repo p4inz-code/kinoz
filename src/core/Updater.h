@@ -3,6 +3,7 @@
 #pragma once
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QUrl>
 
 class QNetworkAccessManager;
@@ -62,6 +63,17 @@ public:
     void download(bool automatic = false);
     bool installAndQuit();
 
+    // Repair and rollback. installVersion(current()) reinstalls this very version over itself (files are checked and replaced, your
+    // data stays); an older version number goes back to it (the setup is told this is on purpose). Same checks as an update:
+    // the file comes from this project's release page and must match its published SHA-256. Nothing happens until "Restart now".
+    void installVersion(const QString& version);
+    void repair() { installVersion(current()); }
+    void fetchVersions();                                             // the last few releases that have a build for this system
+    QStringList versions() const { return m_versions; }
+    QString versionsError() const { return m_versionsError; }
+    bool isRollback() const { return m_repair; }                      // the pending install is a repair or a rollback, not an update
+    static bool validVersion(const QString& v);                      // "1.2.3" only: nothing else is ever put into a download address
+
     // Called once at start-up, before any window exists. If a verified update was left staged ("Later"),
     // starts applying it and returns true (the caller must then exit at once; the update reopens kinoz).
     // Gives up after two attempts so a broken update can never trap the user in a loop. dryRun: decide, but don't launch.
@@ -76,6 +88,7 @@ public:
 signals:
     void stateChanged();
     void progress(qint64 received, qint64 total);
+    void versionsReady();                                       // fetchVersions() finished (check versions() / versionsError())
     void updateFound(const QString& version);                   // automatic checks, when the user must act
     void readyToInstall(const QString& version, bool automatic); // downloaded and verified: ask "restart now / later"
     void aboutToRestart(const QString& version);                 // just before the update starts and kinoz quits (the app saves where you were)
@@ -97,7 +110,7 @@ public:
     static bool redirectAllowed(const QUrl& u);                 // a redirect may only lead to https on github.com or githubusercontent.com
 private:
     void guard(QNetworkReply* r);                               // abort the request if it is sent anywhere else
-    static bool launchApply(const QString& file);               // platform specific: hand over to the new version
+    static bool launchApply(const QString& file, bool allowDowngrade = false);   // platform specific: hand over to the new version
     QNetworkAccessManager* net();
 
     JsonStore* m_set;
@@ -116,4 +129,7 @@ private:
     int m_checkFails = 0, m_dlTries = 0;
     qint64 m_assetSize = 0, m_resumeFrom = 0;
     bool m_noResume = false, m_statusChecked = false;
+    bool m_repair = false, m_downgrade = false;     // this install is a repair / rollback (not staged, may go to an older version)
+    QStringList m_versions;
+    QString m_versionsError;
 };

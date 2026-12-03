@@ -129,8 +129,14 @@ void SettingsPage::addSwitch(Page p, const QString& key, bool def, const QString
     s->setAccessibleName(title);
     s->setAccessibleDescription(desc);
     s->setChecked(m_set->flag(key, def));
-    connect(s, &QAbstractButton::toggled, this, [this, key](bool on) { m_set->set(key, on); emit changed(key); });
+    connect(s, &QAbstractButton::toggled, this, [this, key](bool on) { m_set->set(key, on); emit changed(key); update(); });
     m_rows[p].push_back({key, title, desc, s});
+}
+
+QString SettingsPage::muteNote() const {
+    if (!m_set->flag("rememberMute", true)) return tr("Off: kinoz always starts with sound");
+    if (m_set->flag("forgetOnExit", false)) return tr("Not kept: Clean identity on close forgets it every time");
+    return tr("Kept: quit muted, start muted");
 }
 
 void SettingsPage::addSeg(Page p, const QString& key, const QStringList& labels, const QVector<double>& values, double def, const QString& title, const QString& desc) {
@@ -376,7 +382,24 @@ void SettingsPage::buildAbout() {
     m_updMode = new Segmented({tr("Automatic"), tr("Notify me"), tr("Off")}, this);
     m_updMode->setCurrent(m_up->mode());
     connect(m_updMode, &Segmented::currentChanged, this, [this](int i) { m_up->setMode(i); update(); });
-    m_pageWidgets[About] << m_updBtn << m_skipVer << src << lic << rel << m_updMode;
+    // Repair (reinstall this version, files checked, data kept) and the way back to an older version. Both go through the same
+    // verified download as an update, and nothing is applied until "Restart now".
+    m_repairBtn = new TextButton(tr("Repair kinoz"), this);
+    m_repairBtn->setAccessibleDescription(tr("Download this version again and replace its program files. Your data stays."));
+    connect(m_repairBtn, &QAbstractButton::clicked, this, [this] { m_up->repair(); });
+    m_histBtn = new TextButton(tr("Version history…"), this);
+    m_histBtn->setAccessibleDescription(tr("Go back to an earlier version. Your data stays."));
+    connect(m_histBtn, &QAbstractButton::clicked, this, [this] { m_histBtn->setEnabled(false); m_up->fetchVersions(); });
+    connect(m_up, &Updater::versionsReady, this, [this] {
+        m_histBtn->setEnabled(true);
+        if (!m_up->versionsError().isEmpty()) { m_updStatus = m_up->versionsError(); update(); return; }
+        auto* menu = new PopupMenu(this);
+        menu->addHeader(tr("Install this version (your data stays)"));
+        for (const QString& v : m_up->versions()) menu->addItem(v, v == Updater::current() ? tr("%1 (installed)").arg(v) : v, v == Updater::current());
+        connect(menu, &PopupMenu::triggered, this, [this](const QString& v) { m_up->installVersion(v); });
+        menu->popupAbove(QRect(m_histBtn->mapToGlobal(QPoint(0, 0)), m_histBtn->size()));
+    });
+    m_pageWidgets[About] << m_updBtn << m_skipVer << src << lic << rel << m_updMode << m_repairBtn << m_histBtn;
 
     m_legal = new QTextBrowser(this);
     m_legal->setOpenExternalLinks(true);
@@ -431,6 +454,7 @@ void SettingsPage::refreshUpdate() {
     }
     m_updBtn->resize(m_updBtn->sizeHint());
     if (m_skipVer) m_skipVer->setEnabled(m_up->state() == Updater::Available && m_up->canInstall());      // only while an update is on offer
+    if (m_repairBtn) { const bool busy = m_up->state() == Updater::Checking || m_up->state() == Updater::Downloading; m_repairBtn->setEnabled(!busy); }
     update();
 }
 
@@ -502,10 +526,11 @@ void SettingsPage::resizeEvent(QResizeEvent*) {
     if (m_infoView) m_infoView->setGeometry(content);
     if (m_copyDiag) m_copyDiag->setGeometry(24, height() - 56, m_copyDiag->sizeHint().width(), 36);
     if (m_legal) m_legal->setGeometry(24, 116, width() - 48, height() - 132);
-    if (m_pageWidgets[About].size() == 6) {
+    if (m_pageWidgets[About].size() == 8) {
         int x = 24; const int y = 500;
         m_updBtn->resize(m_updBtn->sizeHint()); m_updBtn->move(x, y); x += m_updBtn->width() + 10;
-        { auto* w = m_pageWidgets[About][1]; const QSize sz = w->sizeHint(); w->setGeometry(x, y, sz.width(), sz.height()); }
+        { auto* w = m_pageWidgets[About][1]; const QSize sz = w->sizeHint(); w->setGeometry(x, y, sz.width(), sz.height()); x += sz.width() + 10; }
+        for (int i = 6; i <= 7; ++i) { auto* w = m_pageWidgets[About][i]; const QSize sz = w->sizeHint(); w->setGeometry(x, y, sz.width(), sz.height()); x += sz.width() + 10; }
         x = 24;
         for (int i = 2; i <= 4; ++i) { auto* w = m_pageWidgets[About][i]; const QSize sz = w->sizeHint(); w->setGeometry(x, 544, sz.width(), sz.height()); x += sz.width() + 10; }
         m_updMode->setGeometry(width() - 28 - m_updMode->sizeHint().width(), 590, m_updMode->sizeHint().width(), 30);
@@ -525,7 +550,7 @@ void SettingsPage::paintEvent(QPaintEvent*) {
         int y = 118;
         for (const Row& r : m_rows[m_page]) {
             p.setPen(c.text); p.setFont(Theme::i().font(15, QFont::Medium)); p.drawText(QRectF(24, y + (rh == 56 ? 6 : rh <= 40 ? 0 : 4), width() * 0.52, 22), Qt::AlignVCenter, r.title);
-            p.setPen(c.muted); p.setFont(Theme::i().font(12)); p.drawText(QRectF(24, y + (rh == 56 ? 28 : rh <= 40 ? 20 : 25), width() * 0.5, 18), Qt::AlignVCenter, QFontMetrics(p.font()).elidedText(r.desc, Qt::ElideRight, int(width() * 0.5)));
+            p.setPen(c.muted); p.setFont(Theme::i().font(12)); p.drawText(QRectF(24, y + (rh == 56 ? 28 : rh <= 40 ? 20 : 25), width() * 0.5, 18), Qt::AlignVCenter, QFontMetrics(p.font()).elidedText(r.key == QLatin1String("rememberMute") ? muteNote() : r.desc, Qt::ElideRight, int(width() * 0.5)));
             y += rh;
         }
         if (m_page == Privacy) {

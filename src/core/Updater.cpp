@@ -149,7 +149,9 @@ void Updater::setMode(int m) {
 void Updater::checkAutoIfDue() {
     if (mode() == Off) return;
     const qint64 last = qint64(m_set->num("lastUpdateCheck", 0));
-    if (QDateTime::currentSecsSinceEpoch() - last < 24 * 3600) return;
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    if (last > now + 3600) { Log::warn("updater", QStringLiteral("last check is in the future (the clock was set back); treating it as never checked")); }   // otherwise no check until real time catches up
+    else if (now - last < 24 * 3600) return;
     checkNow(false);
 }
 
@@ -184,9 +186,11 @@ void Updater::stage() {
 }
 
 // Hand over to the new version. Returns true when it was started; the caller then quits at once.
-bool Updater::launchApply(const QString& file) {
+bool Updater::launchApply(const QString& file, bool allowDowngrade) {
 #ifdef Q_OS_WIN
-    return QProcess::startDetached(file, {QStringLiteral("/SILENT"), QStringLiteral("/SUPPRESSMSGBOXES"), QStringLiteral("/NORESTART"), QStringLiteral("/CLOSEAPPLICATIONS")});
+    QStringList a{QStringLiteral("/SILENT"), QStringLiteral("/SUPPRESSMSGBOXES"), QStringLiteral("/NORESTART"), QStringLiteral("/CLOSEAPPLICATIONS")};
+    if (allowDowngrade) a << QStringLiteral("/ALLOWDOWNGRADE=1");                // going back to an older version was asked for on purpose
+    return QProcess::startDetached(file, a);
 #elif defined(Q_OS_MACOS)
     const QString bundle = macBundlePath();
     if (bundle.isEmpty()) return false;
@@ -267,7 +271,7 @@ bool Updater::applyPendingOnStartup(JsonStore* settings, bool dryRun) {
 void Updater::checkNow(bool manual) {
     if (m_state == Checking || m_state == Downloading) return;
     if (m_state == Ready) return;                      // a verified update is already waiting: don't check (or download) again
-    m_manual = manual;
+    m_manual = manual; m_repair = false; m_downgrade = false;
     Log::info("updater", QStringLiteral("check started (%1)").arg(manual ? "manual" : "automatic"));
     setState(Checking, {}, tr("Checking…"));
     QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/%1/releases/latest").arg(QString::fromLatin1(kRepo))));
@@ -380,7 +384,7 @@ void Updater::afterAssetChosen(const QString& shaUrl) {
     if (m_assetName.isEmpty() || !urlAllowed(m_assetUrl)) {
         Log::warn("updater", QStringLiteral("version %1 has no build for this system").arg(m_latest));
         m_assetUrl = QUrl();
-        setState(Available, {}, tr("Version %1 is out, but there is no build for this system yet.").arg(m_latest));
+        setState(m_repair ? Failed : Available, m_repair ? tr("There is no build of version %1 for this system.").arg(m_latest) : QString(), m_repair ? QString() : tr("Version %1 is out, but there is no build for this system yet.").arg(m_latest));
         return;
     }
     const QString why = unsupportedReason();
@@ -415,10 +419,15 @@ void Updater::finishAvailable() {
         Log::warn("updater", QStringLiteral("no checksum for %1; refusing to install").arg(m_latest));
         m_assetUrl = QUrl();
         m_set->set("lastUpdateCheck", 0.0);
-        setState(Failed, tr("Version %1 is out, but its checksum couldn't be fetched, so kinoz won't install it yet. Try again in a moment.").arg(m_latest), {});
+        setState(Failed, m_repair ? tr("Couldn't get the checksum for version %1, so kinoz won't install it. Try again in a moment.").arg(m_latest) : tr("Version %1 is out, but its checksum couldn't be fetched, so kinoz won't install it yet. Try again in a moment.").arg(m_latest), {});
         return;
     }
     Log::info("updater", QStringLiteral("version %1 is available (%2, %3 bytes)").arg(m_latest, m_assetName).arg(m_assetSize));
+    if (m_repair) {                                                    // the user asked for this install: fetch it right away
+        setState(Available, {}, m_downgrade ? tr("Going back to version %1…").arg(m_latest) : tr("Reinstalling version %1…").arg(m_latest));
+        download(false);
+        return;
+    }
     setState(Available, {}, tr("Version %1 is available.").arg(m_latest));
     if (m_manual) return;
     if (mode() == Automatic && m_assetUrl.isValid()) { download(true); return; }    // background download; the prompt comes when it is verified
@@ -522,18 +531,73 @@ void Updater::onDownloaded() {
     }
     QFile::remove(m_file);
     if (!QFile::rename(part, m_file)) { failDownload(tr("Couldn't save the update.")); return; }
-    stage();                                                         // survives a restart: applied at the next start if the user says "Later"
+    if (!m_repair) stage();                                          // survives a restart: applied at the next start if the user says "Later" (never for a repair or rollback)
     Log::info("updater", QStringLiteral("version %1 downloaded and verified").arg(m_latest));
     m_set->set("updateLast", QStringLiteral("%1 downloaded and verified").arg(m_latest));
     setState(Ready, {}, tr("Version %1 is downloaded and verified: SHA-256 %2…%3 matches the one published with the release. Restart to finish; kinoz brings you back to where you were.").arg(m_latest, m_sha.left(6), m_sha.right(6)));
-    emit readyToInstall(m_latest, m_auto);
+    if (!m_repair) emit readyToInstall(m_latest, m_auto);
+}
+
+bool Updater::validVersion(const QString& v) {
+    static const QRegularExpression re(QStringLiteral("^[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$"));
+    return re.match(v).hasMatch();
+}
+
+// Repair (the version you have) or rollback (an older one). The address is built from the version number and nothing else,
+// the checksum comes from the release's .sha256 file, and the file is checked again before it runs, like every update.
+void Updater::installVersion(const QString& version) {
+    if (m_state == Checking || m_state == Downloading) return;
+    if (!validVersion(version)) { setState(Failed, tr("That isn't a version number."), {}); return; }
+    m_manual = true; m_repair = true; m_downgrade = isNewer(current(), version);
+    Log::info("updater", QStringLiteral("%1 requested: version %2").arg(m_downgrade ? "rollback" : (version == current() ? "repair" : "install"), version));
+    discardStaged();
+    m_latest = version; m_notes.clear(); m_sha.clear(); m_assetSize = 0;
+    m_assetName = assetNameFor(version);
+    m_page = QUrl(QStringLiteral("https://github.com/%1/releases/tag/v%2").arg(QString::fromLatin1(kRepo), version));
+    const QString base = QStringLiteral("https://github.com/%1/releases/download/v%2/%3").arg(QString::fromLatin1(kRepo), version, m_assetName);
+    m_assetUrl = QUrl(base);
+    setState(Checking, {}, tr("Looking up version %1…").arg(version));
+    afterAssetChosen(base + QStringLiteral(".sha256"));
+}
+
+void Updater::fetchVersions() {
+    m_versions.clear(); m_versionsError.clear();
+    QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/%1/releases?per_page=12").arg(QString::fromLatin1(kRepo))));
+    req.setRawHeader("Accept", "application/vnd.github+json");
+    req.setRawHeader("User-Agent", QByteArray("kinoz/") + APP_VERSION);
+    req.setTransferTimeout(15000);
+    auto* rr = net()->get(req);
+    guard(rr);
+    connect(rr, &QNetworkReply::finished, this, [this, rr] {
+        rr->deleteLater();
+        const int http = rr->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (rr->error() != QNetworkReply::NoError) {
+            m_versionsError = (http == 403 || http == 429) ? tr("GitHub is limiting requests from this network right now. Try again in a while.") : tr("Couldn't reach the update server.");
+            Log::warn("updater", QStringLiteral("version list failed: HTTP %1, network error %2").arg(http).arg(int(rr->error())));
+            emit versionsReady();
+            return;
+        }
+        for (const auto& v : QJsonDocument::fromJson(rr->readAll()).array()) {
+            const QJsonObject o = v.toObject();
+            if (o.value("draft").toBool() || o.value("prerelease").toBool()) continue;
+            QString tag = o.value("tag_name").toString();
+            if (tag.startsWith('v', Qt::CaseInsensitive)) tag.remove(0, 1);
+            if (!validVersion(tag)) continue;
+            bool has = false;
+            for (const auto& a : o.value("assets").toArray()) if (a.toObject().value("name").toString() == assetNameFor(tag)) has = true;
+            if (has) m_versions << tag;
+        }
+        Log::info("updater", QStringLiteral("version list: %1 releases with a build for this system").arg(m_versions.size()));
+        if (m_versions.isEmpty()) m_versionsError = tr("No earlier versions were found for this system.");
+        emit versionsReady();
+    });
 }
 
 bool Updater::installAndQuit() {
     if (m_state != Ready) return false;
     Log::info("updater", QStringLiteral("restart requested to apply %1").arg(m_latest));
     emit aboutToRestart(m_latest);                                   // synchronous: the app writes where you were before the process goes away
-    if (!launchApply(m_file)) {
+    if (!launchApply(m_file, m_downgrade)) {
         Log::error("updater", QStringLiteral("couldn't start applying %1").arg(m_latest));
         setState(Failed, tr("Couldn't start the update. Try again."), {});
         return false;

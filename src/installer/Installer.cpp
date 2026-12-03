@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Atharva Patil, P4inz Interactive Labs. Free software: see LICENSE and ADDITIONAL_TERMS.md (the credit must be kept).
 #include "core/Doctor.h"
 #include "installer/Installer.h"
+#include "core/Log.h"
 
 #ifndef Q_OS_WIN
 namespace Installer {
@@ -19,6 +20,7 @@ void registerDefaultApp(const QString&) {}
 
 #include <QApplication>
 #include <QCryptographicHash>
+#include <QDate>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -30,6 +32,7 @@ void registerDefaultApp(const QString&) {}
 #include <QJsonObject>
 #include <QKeyEvent>
 #include <QLocale>
+#include <QRegularExpression>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -50,7 +53,12 @@ void registerDefaultApp(const QString&) {}
 
 #include <windows.h>
 #include <shlobj.h>
+#include <shobjidl.h>
+#include <propkey.h>
+#include <propvarutil.h>
 #include <tlhelp32.h>
+#include <winioctl.h>
+#include <ntddstor.h>
 
 namespace {
 const QString kApp = QStringLiteral("kinoz");
@@ -58,10 +66,21 @@ const QString kUninstallKey = QStringLiteral("Software\\Microsoft\\Windows\\Curr
 const QString kProgId = QStringLiteral("kinoz.Media");
 const QString kVersion = QStringLiteral(APP_VERSION);
 
+// ---------------------------------------------------------------- test mode
+// `--test-root <name>`: every registry write goes under HKCU\Software\kinoz-test\<name>, shortcuts and the log go to a temp folder,
+// nothing is announced to Explorer. The whole life cycle (install, update, repair, uninstall) can then be tested on any PC.
+QString g_testRoot, g_testDir;
+bool testMode() { return !g_testRoot.isEmpty(); }
+QString rk(const QString& sub) { return g_testRoot.isEmpty() ? sub : QStringLiteral("Software\\kinoz-test\\") + g_testRoot + QLatin1Char('\\') + sub; }
+void notifyAssoc() { if (!testMode()) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr); }
+
 // ---------------------------------------------------------------- log (so a failed setup can always be explained)
-QString logPath() { return QDir::tempPath() + "/kinoz-setup.log"; }
+// One file in the temp folder; at 1 MB it is rotated (kept: the current one and two older ones).
+QString logPath() { return (testMode() ? g_testDir : QDir::tempPath()) + "/kinoz-setup.log"; }
 void logLine(const QString& s) {
+    QDir().mkpath(QFileInfo(logPath()).absolutePath());
     QFile f(logPath());
+    if (f.exists() && f.size() > 1024 * 1024) { QFile::remove(logPath() + ".2"); QFile::rename(logPath() + ".1", logPath() + ".2"); QFile::rename(logPath(), logPath() + ".1"); }
     if (f.open(QIODevice::Append | QIODevice::Text)) { QTextStream t(&f); t << QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss") << "  " << s << '\n'; }
 }
 
@@ -69,7 +88,7 @@ void logLine(const QString& s) {
 std::wstring ws(const QString& s) { return s.toStdWString(); }
 bool regSet(const QString& sub, const QString& name, const QString& value) {
     HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, ws(sub).c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, ws(rk(sub)).c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
     const std::wstring v = ws(value), n = ws(name);
     const LONG r = RegSetValueExW(k, name.isEmpty() ? nullptr : n.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE*>(v.c_str()), DWORD((v.size() + 1) * sizeof(wchar_t)));
     RegCloseKey(k);
@@ -77,31 +96,35 @@ bool regSet(const QString& sub, const QString& name, const QString& value) {
 }
 bool regSetDword(const QString& sub, const QString& name, DWORD value) {
     HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, ws(sub).c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, ws(rk(sub)).c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
     const LONG r = RegSetValueExW(k, ws(name).c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
     RegCloseKey(k);
     return r == ERROR_SUCCESS;
 }
 bool regSetNone(const QString& sub, const QString& name) {
     HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, ws(sub).c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, ws(rk(sub)).c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
     const LONG r = RegSetValueExW(k, ws(name).c_str(), 0, REG_NONE, nullptr, 0);
     RegCloseKey(k);
     return r == ERROR_SUCCESS;
 }
-void regDeleteTree(const QString& sub) { RegDeleteTreeW(HKEY_CURRENT_USER, ws(sub).c_str()); }
+void regDeleteTree(const QString& sub) { RegDeleteTreeW(HKEY_CURRENT_USER, ws(rk(sub)).c_str()); }
 void regDeleteValue(const QString& sub, const QString& name) {
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, ws(sub).c_str(), 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, ws(rk(sub)).c_str(), 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
     RegDeleteValueW(k, ws(name).c_str());
     RegCloseKey(k);
 }
 QString regGetString(const QString& sub, const QString& name) {
     wchar_t buf[1024]; DWORD sz = sizeof(buf);
-    if (RegGetValueW(HKEY_CURRENT_USER, ws(sub).c_str(), ws(name).c_str(), RRF_RT_REG_SZ, nullptr, buf, &sz) != ERROR_SUCCESS) return {};
+    if (RegGetValueW(HKEY_CURRENT_USER, ws(rk(sub)).c_str(), ws(name).c_str(), RRF_RT_REG_SZ, nullptr, buf, &sz) != ERROR_SUCCESS) return {};
     return QString::fromWCharArray(buf);
 }
-bool regExists(const QString& sub) { HKEY k; if (RegOpenKeyExW(HKEY_CURRENT_USER, ws(sub).c_str(), 0, KEY_READ, &k) != ERROR_SUCCESS) return false; RegCloseKey(k); return true; }
+DWORD regGetDword(const QString& sub, const QString& name, DWORD def) {
+    DWORD v = 0, sz = sizeof(v);
+    return RegGetValueW(HKEY_CURRENT_USER, ws(rk(sub)).c_str(), ws(name).c_str(), RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS ? v : def;
+}
+bool regExists(const QString& sub) { HKEY k; if (RegOpenKeyExW(HKEY_CURRENT_USER, ws(rk(sub)).c_str(), 0, KEY_READ, &k) != ERROR_SUCCESS) return false; RegCloseKey(k); return true; }
 
 QStringList mediaExtensions() {
     QStringList l;
@@ -123,6 +146,19 @@ bool versionNewer(const QString& a, const QString& b) {      // is a newer than 
     return false;
 }
 
+bool onUsbBus(const QString& root) {
+    const QString dev = QStringLiteral("\\\\.\\") + root.left(2);
+    HANDLE h = CreateFileW(ws(dev).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    STORAGE_PROPERTY_QUERY q{}; q.PropertyId = StorageDeviceProperty; q.QueryType = PropertyStandardQuery;
+    alignas(8) char buf[1024] = {}; DWORD got = 0;
+    bool usb = false;
+    if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, buf, sizeof buf, &got, nullptr) && got >= sizeof(STORAGE_DEVICE_DESCRIPTOR))
+        usb = reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR*>(buf)->BusType == BusTypeUsb;
+    CloseHandle(h);
+    return usb;
+}
+
 // Prefer a fixed drive other than C: (so nothing lands on the system drive); otherwise the normal per-user folder.
 QString defaultInstallDir() {
     const QString prev = installedDir();
@@ -133,25 +169,26 @@ QString defaultInstallDir() {
         const QString root = v.rootPath();
         if (root.startsWith("C", Qt::CaseInsensitive)) continue;
         if (GetDriveTypeW(ws(QDir::toNativeSeparators(root)).c_str()) != DRIVE_FIXED) continue;
+        if (onUsbBus(root)) continue;                                           // it would vanish when unplugged
         if (v.bytesAvailable() > bestFree) { bestFree = v.bytesAvailable(); best = root; }
     }
     if (!best.isEmpty()) return QDir::toNativeSeparators(QDir::cleanPath(best + "/Programs/kinoz"));
     return QDir::toNativeSeparators(QDir::cleanPath(qEnvironmentVariable("LOCALAPPDATA") + "/Programs/kinoz"));
 }
 
-// Ask a running kinoz that lives in `dir` to close (gracefully first), so its files can be replaced.
-void closeRunning(const QString& dir) {
+// Ask a running kinoz that lives in `dir` to close (gracefully first), so its files can be replaced. Returns how many were closed.
+int closeRunning(const QString& dir) {
     const QString exe = QDir::toNativeSeparators(QDir::cleanPath(dir + "/kinoz.exe")).toLower();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
+    if (snap == INVALID_HANDLE_VALUE) return 0;
     PROCESSENTRY32W pe{sizeof(pe)};
     QVector<DWORD> pids;
     if (Process32FirstW(snap, &pe)) do {
         if (_wcsicmp(pe.szExeFile, L"kinoz.exe") != 0 || pe.th32ProcessID == GetCurrentProcessId()) continue;
         HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
         if (!h) continue;
-        wchar_t path[MAX_PATH]; DWORD n = MAX_PATH;
-        if (QueryFullProcessImageNameW(h, 0, path, &n) && QString::fromWCharArray(path).toLower() == exe) pids << pe.th32ProcessID;
+        wchar_t path[MAX_PATH * 2]; DWORD n = MAX_PATH * 2;
+        if (QueryFullProcessImageNameW(h, 0, path, &n) && QDir::toNativeSeparators(QString::fromWCharArray(path)).toLower() == exe) pids << pe.th32ProcessID;
         CloseHandle(h);
     } while (Process32NextW(snap, &pe));
     CloseHandle(snap);
@@ -160,21 +197,124 @@ void closeRunning(const QString& dir) {
         EnumWindows([](HWND w, LPARAM l) -> BOOL { DWORD p = 0; GetWindowThreadProcessId(w, &p); if (p == reinterpret_cast<Ctx*>(l)->pid) PostMessageW(w, WM_CLOSE, 0, 0); return TRUE; }, reinterpret_cast<LPARAM>(&ctx));
         HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
         if (!h) continue;
-        if (WaitForSingleObject(h, 6000) != WAIT_OBJECT_0) { logLine("kinoz did not close in time; ending it"); TerminateProcess(h, 0); WaitForSingleObject(h, 2000); }
+        if (WaitForSingleObject(h, 8000) != WAIT_OBJECT_0) {
+            logLine("kinoz did not close in time; ending it");
+            TerminateProcess(h, 0); WaitForSingleObject(h, 3000);
+            QFile::remove(dir + "/data/running.marker");                  // otherwise the next start would count this as a crash
+            QFile::remove(QDir::cleanPath(qEnvironmentVariable("LOCALAPPDATA") + "/kinoz/running.marker"));
+        }
         CloseHandle(h);
     }
+    if (!pids.isEmpty()) logLine(QStringLiteral("closed %1 running kinoz").arg(pids.size()));
+    return pids.size();
 }
 
 struct Options {
     QString dest;
     bool rightClick = true, openWith = true, desktop = false, launch = true, silent = false;
     bool deleteData = false;           // uninstall only
+    bool allowDowngrade = false;       // installing an older version over a newer one (the in-app "go back to an older version")
 };
+
+// The choices made in the first setup are remembered, so a silent update does not undo them.
+const QString kSetupKey = QStringLiteral("Software\\kinoz\\Setup");
+void loadRememberedOptions(Options& o) {
+    o.rightClick = regGetDword(kSetupKey, "RightClick", 1) != 0;
+    o.openWith = regGetDword(kSetupKey, "OpenWith", 1) != 0;
+    o.desktop = regGetDword(kSetupKey, "Desktop", 0) != 0;
+}
+void saveRememberedOptions(const Options& o) {
+    regSetDword(kSetupKey, "RightClick", o.rightClick); regSetDword(kSetupKey, "OpenWith", o.openWith); regSetDword(kSetupKey, "Desktop", o.desktop);
+}
 
 using Progress = std::function<void(qint64 done, qint64 total, const QString& stage, const QString& file)>;
 
-QString startMenuLink() { return QStandardPaths::writableLocation(QStandardPaths::ApplicationsLocation) + "/kinoz.lnk"; }
-QString desktopLink() { return QStandardPaths::writableLocation(QStandardPaths::DesktopLocation) + "/kinoz.lnk"; }
+QString startMenuLink() { return testMode() ? g_testDir + "/shortcuts/kinoz.lnk" : QStandardPaths::writableLocation(QStandardPaths::ApplicationsLocation) + "/kinoz.lnk"; }
+QString desktopLink() { return testMode() ? g_testDir + "/shortcuts/desktop-kinoz.lnk" : QStandardPaths::writableLocation(QStandardPaths::DesktopLocation) + "/kinoz.lnk"; }
+const wchar_t* kAumid = L"P4inz.kinoz";                  // the app's identity for the taskbar, jump lists and the media overlay (also set by the app itself)
+
+// A real shortcut: target, working folder, icon, description and the AppUserModelID (QFile::link can't set the last one).
+bool makeShortcut(const QString& lnk, const QString& exe, const QString& desc) {
+    QDir().mkpath(QFileInfo(lnk).absolutePath());
+    QFile::remove(lnk);
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool ok = false;
+    IShellLinkW* sl = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&sl)))) {
+        const std::wstring e = ws(QDir::toNativeSeparators(exe)), d = ws(QDir::toNativeSeparators(QFileInfo(exe).absolutePath())), t = ws(desc);
+        sl->SetPath(e.c_str()); sl->SetWorkingDirectory(d.c_str()); sl->SetDescription(t.c_str()); sl->SetIconLocation(e.c_str(), 0);
+        IPropertyStore* ps = nullptr;
+        if (SUCCEEDED(sl->QueryInterface(IID_IPropertyStore, reinterpret_cast<void**>(&ps)))) {
+            PROPVARIANT pv;
+            if (SUCCEEDED(InitPropVariantFromString(kAumid, &pv))) { ps->SetValue(PKEY_AppUserModel_ID, pv); ps->Commit(); PropVariantClear(&pv); }
+            ps->Release();
+        }
+        IPersistFile* pf = nullptr;
+        if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&pf)))) { ok = SUCCEEDED(pf->Save(ws(QDir::toNativeSeparators(lnk)).c_str(), TRUE)); pf->Release(); }
+        sl->Release();
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return ok;
+}
+
+// What a shortcut points at and which identity it carries (for the Doctor).
+bool readShortcut(const QString& lnk, QString* target, QString* aumid) {
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool ok = false;
+    IShellLinkW* sl = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&sl)))) {
+        IPersistFile* pf = nullptr;
+        if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&pf)))) {
+            if (SUCCEEDED(pf->Load(ws(QDir::toNativeSeparators(lnk)).c_str(), STGM_READ))) {
+                wchar_t path[MAX_PATH] = {};
+                sl->GetPath(path, MAX_PATH, nullptr, 0);
+                if (target) *target = QString::fromWCharArray(path);
+                IPropertyStore* ps = nullptr;
+                if (aumid && SUCCEEDED(sl->QueryInterface(IID_IPropertyStore, reinterpret_cast<void**>(&ps)))) {
+                    PROPVARIANT pv; PropVariantInit(&pv);
+                    if (SUCCEEDED(ps->GetValue(PKEY_AppUserModel_ID, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) *aumid = QString::fromWCharArray(pv.pwszVal);
+                    PropVariantClear(&pv); ps->Release();
+                }
+                ok = true;
+            }
+            pf->Release();
+        }
+        sl->Release();
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return ok;
+}
+
+// A taskbar pin made before kinoz had an explicit app identity would no longer match the running window (two buttons). Give such pins the identity.
+void stampPinnedShortcuts(const QString& exe) {
+    if (testMode()) return;                                             // tests never touch the real taskbar
+    const QString dir = qEnvironmentVariable("APPDATA") + QStringLiteral("/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar");
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    for (const QFileInfo& fi : QDir(dir).entryInfoList({QStringLiteral("*.lnk")}, QDir::Files)) {
+        QString target, id;
+        if (!readShortcut(fi.absoluteFilePath(), &target, &id)) continue;
+        if (QDir::toNativeSeparators(target).compare(QDir::toNativeSeparators(exe), Qt::CaseInsensitive) != 0 || id == QString::fromWCharArray(kAumid)) continue;
+        IShellLinkW* sl = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&sl)))) {
+            IPersistFile* pf = nullptr; IPropertyStore* ps = nullptr;
+            if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&pf))) && SUCCEEDED(pf->Load(ws(QDir::toNativeSeparators(fi.absoluteFilePath())).c_str(), STGM_READWRITE))
+                && SUCCEEDED(sl->QueryInterface(IID_IPropertyStore, reinterpret_cast<void**>(&ps)))) {
+                PROPVARIANT pv;
+                if (SUCCEEDED(InitPropVariantFromString(kAumid, &pv))) { ps->SetValue(PKEY_AppUserModel_ID, pv); ps->Commit(); PropVariantClear(&pv); }
+                pf->Save(nullptr, TRUE);
+                logLine("gave the taskbar pin " + fi.fileName() + " the app identity");
+            }
+            if (ps) ps->Release();
+            if (pf) pf->Release();
+            sl->Release();
+        }
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+}
+
+const QString kAppPaths = QStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\kinoz.exe");    // so "Win+R kinoz" and "start kinoz" work
+void registerAppPaths(const QString& exe) { regSet(kAppPaths, "", QDir::toNativeSeparators(exe)); regSet(kAppPaths, "Path", QDir::toNativeSeparators(QFileInfo(exe).absolutePath())); }
+void unregisterAppPaths() { regDeleteTree(kAppPaths); }
 
 const QString kCapKey = QStringLiteral("Software\\kinoz\\Capabilities");
 
@@ -191,7 +331,7 @@ void registerCapabilities(const QString& exe) {
     regSet(kCapKey, "ApplicationDescription", QStringLiteral("Fast, calm media player for video, audio, images and GIFs"));
     for (const QString& e : mediaExtensions()) regSet(kCapKey + "\\FileAssociations", "." + e, kProgId);
     regSet(QStringLiteral("Software\\RegisteredApplications"), kApp, kCapKey);
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    notifyAssoc();
 }
 
 void registerShell(const Options& o, const QString& exe) {
@@ -207,23 +347,24 @@ void registerShell(const Options& o, const QString& exe) {
             regSet(k, "MUIVerb", QStringLiteral("Play with kinoz")); regSet(k, "Icon", icon); regSet(k + "\\command", "", cmd);
         }
         const QString d = classes + "Directory\\shell\\kinoz";
-        regSet(d, "MUIVerb", QStringLiteral("Open folder in kinoz")); regSet(d, "Icon", icon); regSet(d + "\\command", "", cmd);
+        regSet(d, "MUIVerb", QStringLiteral("Play folder with kinoz")); regSet(d, "Icon", icon); regSet(d + "\\command", "", cmd);
     }
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    notifyAssoc();
 }
 
 void unregisterShell() {
     const QString classes = QStringLiteral("Software\\Classes\\");
     regDeleteTree(classes + "Applications\\kinoz.exe");
     regDeleteTree(classes + kProgId);
-    regDeleteTree(QStringLiteral("Software\\kinoz"));
+    regDeleteTree(QStringLiteral("Software\\kinoz"));              // capabilities and the remembered setup choices
+    unregisterAppPaths();
     regDeleteValue(QStringLiteral("Software\\RegisteredApplications"), kApp);
     regDeleteTree(classes + "Directory\\shell\\kinoz");
     for (const QString& e : mediaExtensions()) {
         regDeleteValue(classes + "." + e + "\\OpenWithProgids", kProgId);
         regDeleteTree(classes + "SystemFileAssociations\\." + e + "\\shell\\kinoz");
     }
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    notifyAssoc();
 }
 
 void writeUninstallEntry(const QString& dest, const QString& version, qint64 totalBytes) {
@@ -238,13 +379,18 @@ void writeUninstallEntry(const QString& dest, const QString& version, qint64 tot
     regSet(kUninstallKey, "URLInfoAbout", QStringLiteral("https://github.com/p4inz-code/kinoz"));
     regSet(kUninstallKey, "HelpLink", QStringLiteral("https://github.com/p4inz-code/kinoz/issues"));
     if (totalBytes > 0) regSetDword(kUninstallKey, "EstimatedSize", DWORD(totalBytes / 1024));
+    regSet(kUninstallKey, "InstallDate", QDate::currentDate().toString("yyyyMMdd"));
     regSetDword(kUninstallKey, "NoModify", 1);
     regSetDword(kUninstallKey, "NoRepair", 1);
 }
 
-bool vcRuntimeInstalled() {
-    DWORD installed = 0, sz = sizeof(installed);
-    return RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64", L"Installed", RRF_RT_REG_DWORD, nullptr, &installed, &sz) == ERROR_SUCCESS && installed == 1;
+// kinoz ships its own copy of the Visual C++ runtime DLLs next to kinoz.exe; the machine-wide one is only a fallback.
+bool vcRuntimeUpToDate() {
+    DWORD installed = 0, bld = 0, sz = sizeof(installed);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64", L"Installed", RRF_RT_REG_DWORD, nullptr, &installed, &sz) != ERROR_SUCCESS || installed != 1) return false;
+    sz = sizeof(bld);
+    RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64", L"Bld", RRF_RT_REG_DWORD, nullptr, &bld, &sz);
+    return bld >= 31000;
 }
 
 // ---------------------------------------------------------------- manifest: every file has a SHA-256, written at build time
@@ -293,11 +439,32 @@ QVector<Check> runDoctor(const QString& dest, const QString& payload) {
         if (!missing && !changed) add(QObject::tr("Program files"), QObject::tr("%1 files verified").arg(man.size()), 0);
         else add(QObject::tr("Program files"), QObject::tr("%1 missing, %2 changed").arg(missing).arg(changed), 2, !payload.isEmpty(), "files");
     }
-    const bool vc = vcRuntimeInstalled();
-    add(QObject::tr("Microsoft runtime"), vc ? QObject::tr("installed") : QObject::tr("missing"), vc ? 0 : 2, QFile::exists(payload + "/vc_redist.x64.exe"), "vc");
+    const bool own = QFile::exists(dest + "/vcruntime140.dll") && QFile::exists(dest + "/msvcp140.dll");
+    const bool vc = own || vcRuntimeUpToDate();
+    add(QObject::tr("Microsoft runtime"), own ? QObject::tr("shipped with kinoz") : (vc ? QObject::tr("installed on this PC") : QObject::tr("missing")), vc ? 0 : 2, QFile::exists(payload + "/vc_redist.x64.exe"), "vc");
 
     const bool lnk = QFile::exists(startMenuLink());
-    add(QObject::tr("Start Menu shortcut"), lnk ? QObject::tr("present") : QObject::tr("missing"), lnk ? 0 : 1, true, "shortcut");
+    if (!lnk) add(QObject::tr("Start Menu shortcut"), QObject::tr("missing"), 1, true, "shortcut");
+    else {                                                                   // present, but does it point here and carry the app's identity?
+        QString target, id;
+        const bool read = readShortcut(startMenuLink(), &target, &id);
+        const bool here = read && QDir::toNativeSeparators(target).compare(QDir::toNativeSeparators(exe), Qt::CaseInsensitive) == 0;
+        const bool ident = read && id == QString::fromWCharArray(kAumid);
+        add(QObject::tr("Start Menu shortcut"), here && ident ? QObject::tr("present") : (!here ? QObject::tr("points somewhere else") : QObject::tr("missing its app identity (taskbar grouping)")), here && ident ? 0 : 1, true, "shortcut");
+    }
+    const bool ap = QDir::toNativeSeparators(regGetString(kAppPaths, "")).compare(QDir::toNativeSeparators(exe), Qt::CaseInsensitive) == 0;
+    add(QObject::tr("Run command"), ap ? QObject::tr("“kinoz” works in Win+R") : QObject::tr("not registered"), ap ? 0 : 1, true, "apppaths");
+    const bool rec = QFile::exists(dest + "/install.json");
+    add(QObject::tr("Install record"), rec ? QObject::tr("present") : QObject::tr("missing (an update will recreate it)"), rec ? 0 : 1, !payload.isEmpty(), "files");
+    int left = 0;
+    { QDirIterator it(dest, {QStringLiteral("*.kz-old")}, QDir::Files, QDirIterator::Subdirectories); while (it.hasNext()) { it.next(); ++left; } }
+    if (QDir(dest + "/.kz-stage").exists()) ++left;
+    if (left) add(QObject::tr("Leftovers"), QObject::tr("%1 leftover file(s) from an earlier update").arg(left), 1, true, "leftovers");
+    QFile sr(dest + "/data/tmp/setup-result.json");
+    if (sr.open(QIODevice::ReadOnly)) {
+        const QJsonObject r = QJsonDocument::fromJson(sr.readAll()).object();
+        if (!r.value("ok").toBool(true)) add(QObject::tr("Last setup"), QObject::tr("failed: %1").arg(r.value("error").toString()), 1);
+    }
     const bool entry = regGetString(kUninstallKey, "InstallLocation").compare(QDir::toNativeSeparators(dest), Qt::CaseInsensitive) == 0;
     add(QObject::tr("Settings → Apps entry"), entry ? QObject::tr("present") : QObject::tr("missing or pointing elsewhere"), entry ? 0 : 1, true, "entry");
     const QString verb = regGetString("Software\\Classes\\SystemFileAssociations\\.mp4\\shell\\kinoz\\command", "");
@@ -327,6 +494,7 @@ QVector<Check> runDoctor(const QString& dest, const QString& payload) {
     return out;
 }
 
+int cleanLeftovers(const QString& dest);
 QString copyOne(const QString& from, const QString& to) {
     QDir().mkpath(QFileInfo(to).absolutePath());
     QFile::remove(to);
@@ -343,10 +511,12 @@ void applyFixes(const QVector<Check>& checks, const QString& dest, const QString
         for (const auto& f : readManifest(payload)) { const QString to = dest + "/" + f.path; if (!QFile::exists(to) || fileSha256(to) != f.sha) logLine("repair " + f.path + " " + copyOne(payload + "/" + f.path, to)); }
         QFile::remove(dest + "/manifest.json"); QFile::copy(payload + "/manifest.json", dest + "/manifest.json");
     }
-    if (fixes.contains("vc")) QProcess::execute(payload + "/vc_redist.x64.exe", {"/install", "/quiet", "/norestart"});
-    if (fixes.contains("shortcut")) { QFile::remove(startMenuLink()); QFile::link(dest + "/kinoz.exe", startMenuLink()); }
+    if (fixes.contains("vc") && QFile::exists(payload + "/vc_redist.x64.exe")) QProcess::execute(payload + "/vc_redist.x64.exe", {"/install", "/quiet", "/norestart"});
+    if (fixes.contains("shortcut")) makeShortcut(startMenuLink(), dest + "/kinoz.exe", QStringLiteral("A calm, fast, offline player for videos, music, images and GIFs"));
     if (fixes.contains("entry")) { QString v; readManifest(dest, &v); writeUninstallEntry(dest, v.isEmpty() ? kVersion : v, 0); }
     if (fixes.contains("shell")) registerShell(o, dest + "/kinoz.exe");
+    if (fixes.contains("apppaths")) registerAppPaths(dest + "/kinoz.exe");
+    if (fixes.contains("leftovers")) cleanLeftovers(dest);
     for (const QString& f : fixes) if (f.startsWith(QLatin1String("core:"))) Doctor::applyCoreFix(f.mid(5), dest + "/data");
     if (fixes.contains("json")) for (const char* n : {"settings.json", "resume.json"}) {
         const QString p = dest + "/data/" + QString::fromLatin1(n);
@@ -365,61 +535,190 @@ bool safeDestination(const QString& dest, QString* why) {
     return true;
 }
 
+// Where kinoz may go: a folder on this PC that the user owns, not too long, and not the middle of someone else's files.
+bool checkDestination(QString& dest, QString* why) {
+    dest = QDir::cleanPath(dest);
+    if (!safeDestination(dest, why)) return false;
+    const QString nd = QDir::toNativeSeparators(dest);
+    if (nd.startsWith(QStringLiteral("\\\\")) || (nd.size() >= 3 && GetDriveTypeW(ws(nd.left(3)).c_str()) == DRIVE_REMOTE)) {
+        *why = QObject::tr("Please choose a folder on this PC. Network folders aren't supported."); return false;
+    }
+    for (const char* v : {"ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"}) {
+        const QString pf = qEnvironmentVariable(v);
+        if (!pf.isEmpty() && nd.toLower().startsWith(QDir::toNativeSeparators(QDir::cleanPath(pf)).toLower())) {
+            *why = QObject::tr("kinoz installs for your user only, so it can't go into Program Files. Choose a folder you own, for example D:\\Programs\\kinoz."); return false;
+        }
+    }
+    if (dest.size() > 180) { *why = QObject::tr("That folder path is too long. Please choose a shorter one."); return false; }
+    const QDir d(dest);
+    bool ours = QFile::exists(dest + "/manifest.json") || QFile::exists(dest + "/install.json") || QFile::exists(dest + "/kinoz.exe");
+    if (!ours && d.exists()) {                                        // what an uninstall that kept the data leaves behind: only "data"
+        const QStringList ents = d.entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System);
+        ours = !ents.isEmpty() && ents == QStringList{QStringLiteral("data")} && QFile::exists(dest + "/data/settings.json");
+    }
+    if (d.exists() && !ours && !d.isEmpty(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System)) {        // someone else's files: use a subfolder
+        const QString sub = dest + "/kinoz";
+        const QDir sd(sub);
+        if (sd.exists() && !QFile::exists(sub + "/manifest.json") && !sd.isEmpty(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System)) {
+            *why = QObject::tr("The folder %1 already holds other files. Please choose an empty folder or a new one.").arg(QDir::toNativeSeparators(dest)); return false;
+        }
+        logLine("destination holds other files; installing into " + sub);
+        dest = sub;
+    }
+    return true;
+}
+
+QString g_lastDest;                                        // where the last install really went (the destination can be adjusted)
+bool g_refusedNewer = false;                               // setup refused because a newer kinoz is installed (exit code 3)
+
+// A file that could not be replaced stays behind as .kz-old, a stage folder as .kz-stage: both are swept away here.
+int cleanLeftovers(const QString& dest) {
+    int n = 0;
+    QDir(dest + "/.kz-stage").removeRecursively();
+    QDirIterator it(dest, {QStringLiteral("*.kz-old"), QStringLiteral("*.part")}, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) { it.next(); if (it.filePath().contains(QStringLiteral("/data/"))) continue; if (QFile::remove(it.filePath())) ++n; }
+    return n;
+}
+
+// The result of the last setup, for the next start of kinoz to read once (so a failed update is explained at once).
+void writeResult(const QString& dest, bool ok, const QString& err) {
+    if (dest.isEmpty() || !QDir(dest).exists()) return;
+    const QString dir = dest + "/data/tmp";
+    QDir().mkpath(dir);
+    QJsonObject o; o["ok"] = ok; o["version"] = kVersion; o["error"] = err; o["at"] = double(QDateTime::currentSecsSinceEpoch());
+    QFile f(dir + "/setup-result.json");
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
+}
+
+// What was installed: every file with its hash and the names ever installed, so a later update can remove what a newer version dropped
+// and uninstall removes everything that was ever there.
+struct Record { QString version; QVector<ManifestFile> files; QStringList names; };
+Record readRecord(const QString& dir) {
+    Record r;
+    QFile f(dir + "/install.json");
+    if (!f.open(QIODevice::ReadOnly)) return r;
+    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    r.version = o.value("version").toString();
+    for (const auto& e : o.value("files").toArray()) {
+        const auto a = e.toObject(); const QString p = a.value("p").toString();
+        if (p.isEmpty() || p.startsWith('/') || p.startsWith('\\') || p.contains(':') || p.contains(QStringLiteral(".."))) continue;
+        r.files.push_back({p, qint64(a.value("s").toDouble()), a.value("h").toString().toLower()});
+    }
+    for (const auto& n : o.value("names").toArray()) { const QString s = n.toString(); if (!s.isEmpty() && !s.contains(QStringLiteral("..")) && !s.contains('/') && !s.contains('\\')) r.names << s; }
+    return r;
+}
+void writeRecord(const QString& dir, const QVector<ManifestFile>& man, const Options& o, const QStringList& oldNames) {
+    QJsonArray files; QSet<QString> names(oldNames.begin(), oldNames.end());
+    for (const auto& f : man) { files.append(QJsonObject{{"p", f.path}, {"s", double(f.size)}, {"h", f.sha}}); names.insert(f.path.section('/', 0, 0)); }
+    QJsonArray nm; for (const QString& n : names) nm.append(n);
+    QJsonObject opts; opts["rightClick"] = o.rightClick; opts["openWith"] = o.openWith; opts["desktop"] = o.desktop;
+    QJsonObject root; root["version"] = kVersion; root["at"] = double(QDateTime::currentSecsSinceEpoch()); root["files"] = files; root["names"] = nm; root["options"] = opts;
+    QFile f(dir + "/install.json");
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+}
+
 QString installJob(const Options& o, const QString& payload, const Progress& progress) {
-    const QString dest = QDir::cleanPath(o.dest);
-    logLine("install to " + dest);
-    QString why;
-    if (!safeDestination(dest, &why)) return why;
+    QString dest = o.dest, why;
+    logLine("install to " + dest + " (version " + kVersion + ")");
+    auto fail = [&](const QString& msg) { logLine("FAILED: " + msg); writeResult(dest, false, msg); return msg; };
+    if (!checkDestination(dest, &why)) return fail(why);
+    g_lastDest = dest;
+    const QString have = installedVersion();
+    if (!have.isEmpty() && versionNewer(have, kVersion) && !o.allowDowngrade) {
+        g_refusedNewer = true;
+        return fail(QObject::tr("A newer kinoz (%1) is already installed. This setup is version %2, so nothing was changed. To go back on purpose, use Settings → About → Version history.").arg(have, kVersion));
+    }
     progress(0, 1, QObject::tr("Checking the setup files"), {});
     // 1. the setup files must be exactly what was built
     const auto man = readManifest(payload);
     qint64 total = 0;
     for (const auto& f : man) total += f.size;
-    if (man.isEmpty()) return QObject::tr("The setup files are incomplete. Please download kinoz again.");
+    if (man.isEmpty()) return fail(QObject::tr("The setup files are incomplete. Please download kinoz again."));
     qint64 checked = 0;
     for (const auto& f : man) {
         progress(checked, qMax<qint64>(total, 1), QObject::tr("Checking the setup files"), QFileInfo(f.path).fileName());
-        if (fileSha256(payload + "/" + f.path) != f.sha) { logLine("payload mismatch: " + f.path); return QObject::tr("A setup file is damaged (%1). Please download kinoz again.").arg(f.path); }
+        if (fileSha256(payload + "/" + f.path) != f.sha) { logLine("payload mismatch: " + f.path); return fail(QObject::tr("A setup file is damaged (%1). Please download kinoz again.").arg(f.path)); }
         checked += f.size;
     }
-    if (!QDir().mkpath(dest)) return QObject::tr("Couldn't create the folder %1.").arg(QDir::toNativeSeparators(dest));
+    if (!QDir().mkpath(dest)) return fail(QObject::tr("Couldn't create the folder %1.").arg(QDir::toNativeSeparators(dest)));
     const qint64 freeB = QStorageInfo(dest).bytesAvailable();
-    if (freeB > 0 && freeB < total + 100ll * 1024 * 1024) return QObject::tr("Not enough free space on that drive (%1 needed).").arg(QLocale().formattedDataSize(total + 100ll * 1024 * 1024));
+    if (freeB > 0 && freeB < total + 100ll * 1024 * 1024) return fail(QObject::tr("Not enough free space on that drive (%1 needed).").arg(QLocale().formattedDataSize(total + 100ll * 1024 * 1024)));
+    const Record oldRec = readRecord(dest);                       // what the previous version installed (before anything is replaced)
+    const auto oldMan = oldRec.files.isEmpty() ? readManifest(dest) : oldRec.files;
     closeRunning(dest);
 
-    // 2. copy, keeping the old files aside so a failure can be undone
+    // 2. stage: copy everything next to the install and check each copy. Nothing installed is touched until all of it is good.
+    const QString stage = dest + "/.kz-stage";
+    QDir(stage).removeRecursively();
+    qint64 done = 0;
+    for (const auto& f : man) {
+        progress(done, qMax<qint64>(total, 1), QObject::tr("Copying files"), QFileInfo(f.path).fileName());
+        const QString to = stage + "/" + f.path;
+        QDir().mkpath(QFileInfo(to).absolutePath());
+        if (!QFile::copy(payload + "/" + f.path, to)) { QDir(stage).removeRecursively(); logLine("stage copy failed " + to); return fail(QObject::tr("Couldn't write %1.").arg(QDir::toNativeSeparators(dest + "/" + f.path))); }
+        if (fileSha256(to) != f.sha) { QDir(stage).removeRecursively(); logLine("stage verify failed " + f.path); return fail(QObject::tr("A copied file did not match (%1). Nothing was changed.").arg(f.path)); }
+        done += f.size;
+    }
+
+    // 3. swap: old files are kept aside until every new one is in place, so a failure can be undone
     QStringList moved, created;
     auto rollback = [&] {
         for (const QString& c : created) QFile::remove(c);
         for (const QString& m : moved) { const QString orig = m.left(m.size() - 7); QFile::remove(orig); QFile::rename(m, orig); }
+        QDir(stage).removeRecursively();
         logLine("rolled back");
     };
-    qint64 done = 0;
     for (const auto& f : man) {
-        progress(done, qMax<qint64>(total, 1), QObject::tr("Copying files"), QFileInfo(f.path).fileName());
+        progress(done, qMax<qint64>(total, 1), QObject::tr("Finishing up"), QFileInfo(f.path).fileName());
         const QString to = dest + "/" + f.path;
         QDir().mkpath(QFileInfo(to).absolutePath());
         if (QFile::exists(to)) {
             QFile::remove(to + ".kz-old");
             if (QFile::rename(to, to + ".kz-old")) moved << to + ".kz-old";
-            else { rollback(); return QObject::tr("Couldn't replace %1. Is kinoz still open?").arg(QDir::toNativeSeparators(to)); }
+            else { rollback(); return fail(QObject::tr("Couldn't replace %1. Is kinoz still open?").arg(QDir::toNativeSeparators(to))); }
         }
-        if (!QFile::copy(payload + "/" + f.path, to)) { rollback(); logLine("copy failed " + to); return QObject::tr("Couldn't write %1.").arg(QDir::toNativeSeparators(to)); }
+        if (!QFile::rename(stage + "/" + f.path, to)) { rollback(); logLine("swap failed " + to); return fail(QObject::tr("Couldn't put %1 in place.").arg(QDir::toNativeSeparators(to))); }
         created << to;
-        done += f.size;
     }
     QFile::remove(dest + "/manifest.json"); QFile::copy(payload + "/manifest.json", dest + "/manifest.json");
-    for (const QString& m : moved) QFile::remove(m);
+    for (const QString& m : moved) QFile::remove(m);                // in use? it stays as .kz-old and is swept at the next start
+    QDir(stage).removeRecursively();
+
+    // 4. files a newer version dropped: in the old list, not in the new one
+    {
+        QSet<QString> now; for (const auto& f : man) now.insert(f.path.toLower());
+        int removed = 0;
+        for (const auto& f : oldMan) {
+            if (now.contains(f.path.toLower()) || f.path.startsWith(QStringLiteral("data/"), Qt::CaseInsensitive)) continue;
+            const QString p = dest + "/" + f.path;
+            if (QFile::exists(p) && (QFile::remove(p) || QFile::rename(p, p + ".kz-old"))) ++removed;
+        }
+        if (removed) logLine(QStringLiteral("removed %1 file(s) the new version no longer has").arg(removed));
+    }
+    writeRecord(dest, man, o, oldRec.names);
     progress(total, qMax<qint64>(total, 1), QObject::tr("Finishing up"), {});
 
-    // 3. runtime, Windows entries, shortcuts
+    // 5. runtime (kinoz ships the Visual C++ runtime DLLs itself; a machine-wide one is only a fallback), Windows entries, shortcuts
     const QString vc = payload + "/vc_redist.x64.exe";
-    if (!vcRuntimeInstalled() && QFile::exists(vc)) { progress(total, total, QObject::tr("Installing the Microsoft runtime"), {}); QProcess::execute(vc, {"/install", "/quiet", "/norestart"}); }
+    if (!QFile::exists(dest + "/vcruntime140.dll") && !vcRuntimeUpToDate() && QFile::exists(vc)) {
+        progress(total, total, QObject::tr("Installing the Microsoft runtime"), {});
+        QProcess p; p.start(vc, {"/install", "/quiet", "/norestart"});
+        if (!p.waitForFinished(120000)) { p.kill(); logLine("runtime installer timed out"); }
+        else if (p.exitCode() != 0 && p.exitCode() != 3010 && p.exitCode() != 1638) logLine(QStringLiteral("runtime installer exit code %1").arg(p.exitCode()));
+    }
     const QString exe = dest + "/kinoz.exe";
     registerShell(o, exe);
+    registerAppPaths(exe);
     writeUninstallEntry(dest, kVersion, total);
-    QFile::remove(startMenuLink()); QFile::link(exe, startMenuLink());
-    if (o.desktop) { QFile::remove(desktopLink()); QFile::link(exe, desktopLink()); }
+    saveRememberedOptions(o);
+    makeShortcut(startMenuLink(), exe, QStringLiteral("A calm, fast, offline player for videos, music, images and GIFs"));
+    stampPinnedShortcuts(exe);
+    if (o.desktop) makeShortcut(desktopLink(), exe, QStringLiteral("kinoz"));
+    const int swept = cleanLeftovers(dest);
+    if (swept) logLine(QStringLiteral("swept %1 leftover file(s)").arg(swept));
+    writeResult(dest, true, {});
+    QDir().mkpath(dest + "/data/logs");
+    QFile::remove(dest + "/data/logs/setup.log"); QFile::copy(logPath(), dest + "/data/logs/setup.log");
     logLine("install ok");
     return {};
 }
@@ -435,17 +734,34 @@ QString uninstallJob(const Options& o, const Progress& progress) {
     }
     QSet<QString> names;                                   // top-level entries that belong to kinoz (never anything else in the folder)
     for (const auto& mf : readManifest(dir)) names.insert(mf.path.section('/', 0, 0));
-    names.insert(QStringLiteral("manifest.json"));
+    const Record rec = readRecord(dir);
+    for (const auto& mf : rec.files) names.insert(mf.path.section('/', 0, 0));
+    for (const QString& n : rec.names) names.insert(n);   // everything any version ever installed, including files a later version dropped
+    for (const char* n : {"manifest.json", "install.json", ".kz-stage"}) names.insert(QString::fromLatin1(n));
     if (o.deleteData) names.insert(QStringLiteral("data"));
-    progress(0, 3, QObject::tr("Closing kinoz"), {});
+    progress(0, 4, QObject::tr("Closing kinoz"), {});
     closeRunning(dir);
-    progress(1, 3, QObject::tr("Removing shortcuts and menu entries"), {});
+    progress(1, 4, QObject::tr("Removing shortcuts and menu entries"), {});
     unregisterShell();
-    regDeleteTree(kUninstallKey);
     QFile::remove(startMenuLink());
     QFile::remove(desktopLink());
-    progress(2, 3, QObject::tr("Removing files"), {});
-    // This process may be running from that folder, so a tiny script removes it right after we exit.
+    if (o.deleteData) {                                    // the data folder can also live in %LOCALAPPDATA% (when the install folder isn't writable)
+        const QString alt = QDir::cleanPath(qEnvironmentVariable("LOCALAPPDATA") + "/kinoz");
+        if (QFile::exists(alt + "/settings.json") || QDir(alt + "/logs").exists()) { QDir(alt).removeRecursively(); logLine("removed data in " + alt); }
+        QFile::remove(QDir::tempPath() + "/kinoz-setup.log");
+    }
+    progress(2, 4, QObject::tr("Removing files"), {});
+    QStringList stubborn;                                  // removed here where possible; whatever is locked (this program itself) is left to the script below
+    for (const QString& n : names) {
+        const QString p = dir + "/" + n;
+        if (QFileInfo(p).isDir()) { if (!QDir(p).removeRecursively()) stubborn << n; }
+        else if (QFile::exists(p) && !QFile::remove(p)) stubborn << n;
+    }
+    cleanLeftovers(dir);
+    // This process may be running from that folder, so a tiny script finishes the job right after we exit. The "Apps" entry is only
+    // removed when the folder really is clean, so a failed removal can be retried from Settings > Apps.
+    progress(3, 4, QObject::tr("Finishing"), {});
+    if (!QFile::exists(dir + "/kinoz.exe")) regDeleteTree(kUninstallKey);        // only when it is really gone; otherwise the script below does it
     const QString nd = QDir::toNativeSeparators(dir);
     const QString bat = QDir::tempPath() + "/kinoz-uninstall.cmd";
     QFile f(bat);
@@ -453,7 +769,7 @@ QString uninstallJob(const Options& o, const Progress& progress) {
         QTextStream s(&f);
         auto esc = [](QString p) { return p.replace('%', QStringLiteral("%%")); };
         s << "@echo off\r\n";
-        for (int pass = 0; pass < 2; ++pass) {              // second pass catches files that were still locked a moment ago
+        for (int pass = 0; pass < 4; ++pass) {              // later passes catch files that were still locked a moment ago
             s << "ping -n 3 127.0.0.1 >nul\r\n";
             for (const QString& n : names) {
                 const QString p = esc(nd + "\\" + QDir::toNativeSeparators(n));
@@ -461,12 +777,13 @@ QString uninstallJob(const Options& o, const Progress& progress) {
             }
             s << "del /f /q \"" << esc(nd) << "\\*.kz-old\" 2>nul\r\n";
         }
+        s << "if not exist \"" << esc(nd) << "\\kinoz.exe\" reg delete \"HKCU\\" << esc(rk(kUninstallKey)) << "\" /f >nul 2>&1\r\n";
         s << "rmdir \"" << esc(nd) << "\" 2>nul\r\n";       // removes the folder only if nothing else is left in it
         s << "del \"%~f0\"\r\n";
         f.close();
         QProcess::startDetached(QStringLiteral("cmd.exe"), {QStringLiteral("/c"), QDir::toNativeSeparators(bat)});
-    }
-    progress(3, 3, QObject::tr("Done"), {});
+    } else regDeleteTree(kUninstallKey);                    // no script possible: at least don't leave a broken entry
+    progress(4, 4, QObject::tr("Done"), {});
     return {};
 }
 
@@ -491,6 +808,8 @@ public:
         m_retry = new TextButton(tr("Try again"), this, true);
         m_fix = new TextButton(tr("Fix problems"), this, true);
         m_back = new TextButton(tr("Back"), this);
+        m_log = new TextButton(tr("Open log"), this);
+        connect(m_log, &QAbstractButton::clicked, this, [] { QDesktopServices::openUrl(QUrl::fromLocalFile(logPath())); });
         m_default = new TextButton(tr("Make kinoz my default player…"), this);
         connect(m_default, &QAbstractButton::clicked, this, [] { QDesktopServices::openUrl(QUrl(QStringLiteral("ms-settings:defaultapps?registeredAppUser=kinoz"))); });
         for (auto* s : {&m_sw1, &m_sw2, &m_sw3}) *s = new Switch(this);
@@ -511,6 +830,7 @@ public:
         connect(&m_fade, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) { m_fadeV = v.toReal(); update(); });
         connect(&Theme::i(), &Theme::changed, this, qOverload<>(&QWidget::update));
         m_installedDir = installedDir();
+        if (hasInstall()) { Options r; loadRememberedOptions(r); m_sw1->setChecked(r.rightClick); m_sw2->setChecked(r.openWith); m_sw3->setChecked(r.desktop); }
     }
 
     bool hasInstall() const { return !m_installedDir.isEmpty(); }
@@ -534,6 +854,7 @@ public:
         m_sw1->setVisible(p == Choose || p == Remove); m_sw2->setVisible(p == Choose); m_sw3->setVisible(p == Choose);
         m_open->setVisible(p == Done && !un); m_close->setVisible(p == Done || p == Failed || p == Maintenance || p == Doctor);
         m_retry->setVisible(p == Failed);
+        m_log->setVisible(p == Failed);
         m_default->setVisible(p == Done && !un);
         m_fix->setVisible(p == Doctor && !m_checking && fixableCount() > 0);
         m_back->setVisible(p == Doctor && hasInstall() && !m_payload.isEmpty());
@@ -572,7 +893,7 @@ protected:
         if (m_page == Maintenance) {
             const auto r = cardRects();
             for (int i = 0; i < r.size(); ++i) if (r[i].contains(e->position())) {
-                if (i == 0) { m_flow = Install; m_opt.dest = m_installedDir; start(); }
+                if (i == 0) { m_flow = Install; m_opt.dest = m_installedDir; const QString iv = installedVersion(); m_opt.allowDowngrade = !iv.isEmpty() && versionNewer(iv, kVersion); start(); }   // picking "older version" is the explicit yes
                 else if (i == 1) { runCheck(); }
                 else { m_flow = Uninstall; setPage(Remove); }
                 return;
@@ -594,6 +915,7 @@ protected:
         if (m_page == Remove) m_sw1->move(x1 - 38, int(c.top()) + 184);
         m_open->setGeometry(x0, int(c.top()) + 306, 140, 42);
         m_retry->setGeometry(x0, int(c.top()) + 306, 120, 42);
+        m_log->setGeometry(x0 + 132 + 112, int(c.top()) + 306, 110, 42);
         m_default->setGeometry(x0, int(c.top()) + 362, m_default->sizeHint().width(), 38);
         const bool bottom = m_page == Maintenance || m_page == Doctor;
         m_close->setGeometry(bottom ? x1 - 100 : (!m_open->isHidden() ? x0 + 152 : (!m_retry->isHidden() ? x0 + 132 : x0)), bottom ? by : int(c.top()) + 306, 100, 40);
@@ -667,13 +989,21 @@ protected:
             int bad = 0; for (const auto& ch : m_checks) if (ch.state > 0) ++bad;
             sub(m_checking ? tr("Checking your installation…") : (m_checks.isEmpty() ? tr("Nothing to check.") : (bad == 0 ? (m_fixedNote.isEmpty() ? tr("Everything looks healthy.") : m_fixedNote) : (m_fixedNote.isEmpty() ? tr("%1 thing(s) need attention.").arg(bad) : m_fixedNote))), 100);
             qreal y = r.top() + 134;
-            for (const auto& ch : m_checks) {
+            // The window has room for about nine rows: problems come first, then the healthy checks, and the rest is summed up in one line.
+            QVector<Check> rows;
+            for (const auto& ch : m_checks) if (ch.state > 0) rows << ch;
+            for (const auto& ch : m_checks) if (ch.state == 0) rows << ch;
+            const int maxRows = qMax(3, int((r.bottom() - 78 - 8 - y) / 26));
+            int hidden = 0; bool hiddenBad = false;
+            if (rows.size() > maxRows) { hidden = rows.size() - (maxRows - 1); hiddenBad = rows[maxRows - 1].state > 0; rows.resize(maxRows - 1); }
+            for (const auto& ch : rows) {
                 const QColor col = ch.state == 0 ? c.accent : (ch.state == 1 ? QColor("#d99a2b") : c.danger);
                 drawIcon(&p, ch.state == 0 ? Icon::Check : Icon::Close, QRectF(x0, y + 4, 18, 18), col, 2.2);
                 p.setPen(c.text); p.setFont(Theme::i().font(13.5)); p.drawText(QRectF(x0 + 28, y, 170, 26), Qt::AlignVCenter, ch.name);
                 p.setPen(c.muted); p.setFont(Theme::i().font(12)); p.drawText(QRectF(x0 + 200, y, w - 200, 26), Qt::AlignVCenter | Qt::AlignLeft, QFontMetrics(p.font()).elidedText(ch.detail, Qt::ElideMiddle, int(w - 204)));
                 y += 26;
             }
+            if (hidden > 0 && !m_checking) { p.setPen(c.muted); p.setFont(Theme::i().font(12)); p.drawText(QRectF(x0 + 28, y, w - 28, 26), Qt::AlignVCenter, (hiddenBad ? tr("and %1 more checks, some need attention") : tr("and %1 more checks, all healthy")).arg(hidden)); }
             if (m_checking) { const qreal ph = QTime::currentTime().msecsSinceStartOfDay() / 700.0; p.setPen(Qt::NoPen); p.setBrush(c.accent); for (int i = 0; i < 3; ++i) { const qreal rr = 3.2 + 1.6 * std::sin(ph * 6.28 + i); p.drawEllipse(QPointF(x0 + 8 + i * 18, y + 16), rr, rr); } }
         } else if (m_page == Remove) {
             title(tr("Remove kinoz?"));
@@ -771,8 +1101,13 @@ protected:
                 QMetaObject::invokeMethod(this, [this, d, tot, stage, file] { m_frac = tot > 0 ? double(d) / double(tot) : 0; m_stage = stage; m_file = file; }, Qt::QueuedConnection);
             };
             const QString err = flow == Install ? installJob(opt, payload, pr) : uninstallJob(opt, pr);
+            const QString used = g_lastDest;                      // the folder can differ from the one typed (see checkDestination)
             QThread::msleep(450);
-            QMetaObject::invokeMethod(this, [this, err] { m_error = err; if (err.isEmpty()) { m_frac = 1; m_installedDir = m_flow == Install ? QDir::toNativeSeparators(m_opt.dest) : QString(); } setPage(err.isEmpty() ? Done : Failed); }, Qt::QueuedConnection);
+            QMetaObject::invokeMethod(this, [this, err, used] {
+                m_error = err;
+                if (err.isEmpty()) { m_frac = 1; if (m_flow == Install && !used.isEmpty()) m_opt.dest = QDir::toNativeSeparators(used); m_installedDir = m_flow == Install ? m_opt.dest : QString(); }
+                setPage(err.isEmpty() ? Done : Failed);
+            }, Qt::QueuedConnection);
         });
         connect(t, &QThread::finished, t, &QObject::deleteLater);
         t->start();
@@ -785,7 +1120,7 @@ private:
     bool m_launch;
     bool m_updating = false, m_checking = false;
     Options m_opt;
-    TextButton *m_primary, *m_cancel, *m_change, *m_open, *m_close, *m_retry, *m_fix, *m_back, *m_default;
+    TextButton *m_primary, *m_cancel, *m_change, *m_open, *m_close, *m_retry, *m_fix, *m_back, *m_default, *m_log;
     Switch *m_sw1 = nullptr, *m_sw2 = nullptr, *m_sw3 = nullptr;
     IconButton* m_x;
     QTimer m_tick;
@@ -812,8 +1147,14 @@ int run(const QStringList& args) {
     const bool silent = args.contains(QStringLiteral("--silent"));
     const bool noLaunch = args.contains(QStringLiteral("--no-launch"));
     const bool installerMode = args.contains(QStringLiteral("--installer")) || args.contains(QStringLiteral("--installer-shots"));
-    const QString payload = installerMode ? QCoreApplication::applicationDirPath() : QString();
     auto arg = [&](const char* name) { const int i = args.indexOf(QString::fromLatin1(name)); return (i >= 0 && i + 1 < args.size()) ? args.at(i + 1) : QString(); };
+    if (!arg("--test-root").isEmpty()) {                               // see "test mode" above: nothing real is touched
+        const QString name = arg("--test-root");
+        if (!QRegularExpression(QStringLiteral("^[A-Za-z0-9_-]{1,40}$")).match(name).hasMatch()) return 4;
+        g_testRoot = name;
+        g_testDir = QDir::tempPath() + "/kinoz-test-" + name;
+    }
+    const QString payload = !arg("--payload").isEmpty() ? QDir::cleanPath(arg("--payload")) : (installerMode ? QCoreApplication::applicationDirPath() : QString());
     logLine(QStringLiteral("--- kinoz setup %1: %2").arg(kVersion, args.join(' ')));
 
     if (args.contains(QStringLiteral("--installer-shots"))) {          // pictures of every page, for the docs
@@ -822,7 +1163,7 @@ int run(const QStringList& args) {
         Theme::i().setMotionMode(2);
         const QVector<Check> sample = {{"Install folder", "F:\\Programs\\kinoz", 0, false, {}}, {"Program files", "142 files verified", 0, false, {}}, {"Microsoft runtime", "installed", 0, false, {}},
                                        {"Start Menu shortcut", "missing", 1, true, "shortcut"}, {"Settings → Apps entry", "present", 0, false, {}}, {"Right-click menu", "“Play with kinoz” is set up", 0, false, {}},
-                                       {"“Open with” list", "present", 0, false, {}}, {"Data folder", "F:\\Programs\\kinoz\\data", 0, false, {}}, {"Settings files", "healthy", 0, false, {}}, {"Disk space", "812 GB free", 0, false, {}}};
+                                       {"“Open with” list", "present", 0, false, {}}, {"Run command", "“kinoz” works in Win+R", 0, false, {}}, {"Install record", "present", 0, false, {}}, {"Data folder", "F:\\Programs\\kinoz\\data", 0, false, {}}, {"Settings files", "healthy", 0, false, {}}, {"Disk space", "812 GB free", 0, false, {}}};
         for (int dark = 0; dark < 2; ++dark) {
             Theme::i().setMode(dark ? Theme::Mode::Dark : Theme::Mode::Light);
             const QString sfx = dark ? "-dark" : "-light";
@@ -842,6 +1183,28 @@ int run(const QStringList& args) {
     Options o;
     o.dest = !arg("--dest").isEmpty() ? QDir::toNativeSeparators(arg("--dest")) : defaultInstallDir();
     o.silent = silent; o.launch = !noLaunch;
+    o.allowDowngrade = args.contains(QStringLiteral("--allow-downgrade"));
+    if (!installedDir().isEmpty()) loadRememberedOptions(o);              // an update keeps the choices made the first time
+    if (args.contains(QStringLiteral("--no-rightclick"))) o.rightClick = false;
+    if (args.contains(QStringLiteral("--no-openwith"))) o.openWith = false;
+    if (args.contains(QStringLiteral("--desktop"))) o.desktop = true;
+
+    // One setup at a time: a second one (double click, update + manual run) would fight over the same files.
+    const std::wstring mname = L"Local\\kinoz-setup-" + ws(g_testRoot.isEmpty() ? QStringLiteral("main") : g_testRoot);
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, mname.c_str());
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        logLine("another setup is already running");
+        if (!silent) MessageBoxW(nullptr, L"Another kinoz setup is already running.", L"kinoz setup", MB_OK | MB_ICONINFORMATION);
+        return 2;
+    }
+
+    auto result = [&](int code, const QString& err) {                  // for scripts and the test harness
+        const QString rf = arg("--result-file");
+        if (rf.isEmpty()) return;
+        QJsonObject r; r["exit"] = code; r["error"] = err; r["version"] = kVersion; r["dest"] = g_lastDest;
+        QFile f(rf);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(QJsonDocument(r).toJson(QJsonDocument::Compact));
+    };
 
     if (silent) {                                                       // updates and scripted installs: no window
         Progress none = [](qint64, qint64, const QString&, const QString&) {};
@@ -850,23 +1213,29 @@ int run(const QStringList& args) {
         else if (args.contains(QStringLiteral("--doctor"))) { const QString d = installedDir(); applyFixes(runDoctor(d, payload), d, payload); }
         else {
             err = installJob(o, payload, none);
-            if (err.isEmpty() && o.launch) QProcess::startDetached(QDir::cleanPath(o.dest + "/kinoz.exe"), {});
+            if (err.isEmpty() && o.launch) QProcess::startDetached(QDir::cleanPath(g_lastDest + "/kinoz.exe"), {});
         }
+        int code = err.isEmpty() ? 0 : 1;
         if (!err.isEmpty()) {
             logLine("FAILED: " + err);
+            if (g_refusedNewer) code = 3;   // already on a newer version: not an error as such
             // An update that could not be applied must not leave the user without a player: reopen what is installed
             // (the failed copy was rolled back, so this is the previous, working version).
             const QString prev = QDir::cleanPath(o.dest + "/kinoz.exe");
             if (!uninstall && o.launch && QFile::exists(prev)) QProcess::startDetached(prev, {});
         }
-        return err.isEmpty() ? 0 : 1;
+        result(code, err);
+        if (mutex) CloseHandle(mutex);
+        return code;
     }
     SetupWindow w(payload, o.dest, o.launch);
     w.begin(args);
     if (QScreen* s = QGuiApplication::primaryScreen()) w.move(s->availableGeometry().center() - QPoint(w.width() / 2, w.height() / 2));
     w.show();
     w.activateWindow();
-    return QApplication::exec();
+    const int rc = QApplication::exec();
+    if (mutex) CloseHandle(mutex);
+    return rc;
 }
 }
 #endif  // Q_OS_WIN

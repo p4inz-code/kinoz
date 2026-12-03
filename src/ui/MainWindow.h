@@ -4,6 +4,7 @@
 #include "core/SessionHandoff.h"
 #include "media/MediaKind.h"
 #include <QHash>
+#include <QSet>
 #include <QTimer>
 #include <QElapsedTimer>
 #include <QVariantAnimation>
@@ -85,6 +86,15 @@ private:
     QString m_selfMsg;
     double m_selfPos = 0;                      // self-test scratch
     QString m_selfPath;                        // self-test scratch
+    void logicTick();                          // the quiet watchdog: does the state agree with itself? ("[logic]" lines, each only once)
+    void checkSetupResult();                   // what the last setup said (a failed update is explained once); also tidies leftovers
+    QTimer m_logicTimer;
+    QSet<QString> m_logicSeen;
+public:
+    const QSet<QString>& logicSeen() const { return m_logicSeen; }
+private:
+    void verifyMute(const char* why);          // is the engine in the state the saved mute says? ("[mute]" lines in the log)
+    bool m_muteVerify = false;                 // check once more right after the first file has loaded
     bool m_muteRestored = false;               // the saved mute state has been applied; from here on changes are remembered
     bool m_shots = false;                     // screenshot run: keep the library open
     bool m_sideAuto = false;                 // the library was hidden by the idle fade (it comes back at the left edge)

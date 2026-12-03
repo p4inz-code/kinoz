@@ -5,6 +5,9 @@
 #include "core/Paths.h"
 #include "core/Updater.h"
 #include <QDateTime>
+#include <QElapsedTimer>
+#include <QJsonArray>
+#include <QRandomGenerator>
 #include <QSet>
 #include <functional>
 #include <QDir>
@@ -14,7 +17,11 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocale>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QSaveFile>
+#include <QCoreApplication>
+#include <QTemporaryDir>
 #include <QSslSocket>
 #include <QStorageInfo>
 #include <QTcpSocket>
@@ -39,6 +46,97 @@ qint64 dirSize(const QString& dir, const QStringList& filters = {}) {
     return n;
 }
 QString sizeText(qint64 b) { return QLocale().formattedDataSize(b, 1); }
+
+// Does what kinoz remembers make sense together, and does it still match the disk? Plain words, a fix only where it is safe.
+bool looksLocalPath(const QString& p) { return !p.isEmpty() && !p.startsWith(QLatin1String("//")) && !p.startsWith(QLatin1String("\\\\")) && (p.contains(QLatin1Char('/')) || p.contains(QLatin1Char('\\'))); }
+bool pathGone(const QString& p, bool isDir) {
+    if (isDir ? QDir(p).exists() : QFileInfo::exists(p)) return false;
+    return QFileInfo(p).dir().exists();                                // the folder around it is there, so it was really moved or deleted
+}
+int countMissingKeys(const QString& file, QStringList* firstFew = nullptr) {
+    QFile f(file);
+    if (!f.open(QIODevice::ReadOnly)) return 0;
+    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    int n = 0, looked = 0;
+    for (auto it = o.begin(); it != o.end() && looked < 600; ++it) {
+        if (!looksLocalPath(it.key())) continue;
+        ++looked;
+        if (pathGone(it.key(), false)) { ++n; if (firstFew && firstFew->size() < 3) firstFew->append(QFileInfo(it.key()).suffix()); }
+    }
+    return n;
+}
+
+void logicChecks(const QString& dataDir, QVector<Check>& out) {
+    auto add = [&](const QString& n, const QString& d, int st, bool fixable = false, const QString& fix = {}) { out.push_back({n, d, st, fixable, fix}); };
+    QFile sf(dataDir + "/settings.json");
+    if (!sf.exists()) return;                                          // a fresh install has nothing to compare yet
+    QJsonObject s; if (sf.open(QIODevice::ReadOnly)) s = QJsonDocument::fromJson(sf.readAll()).object();
+    sf.close();
+    auto flag = [&](const char* k, bool def) { return s.contains(QLatin1String(k)) ? s.value(QLatin1String(k)).toBool(def) : def; };
+    auto num = [&](const char* k, double def) { return s.contains(QLatin1String(k)) ? s.value(QLatin1String(k)).toDouble(def) : def; };
+
+    // settings that cancel each other
+    if (flag("rememberMute", true) && flag("forgetOnExit", false))
+        add(QObject::tr("Remember mute"), QObject::tr("it is forgotten at every close, because Clean identity on close is on. Turn one of them off"), 1);
+    else if (!flag("rememberMute", true) && s.contains(QLatin1String("muted")))
+        add(QObject::tr("Remember mute"), QObject::tr("an old saved mute is lying around while the switch is off"), 1, true, "dropMute");
+    else add(QObject::tr("Remember mute"), QObject::tr("works as set"), 0);
+    if (flag("resume", true) && flag("privateMode", false)) add(QObject::tr("Resume points"), QObject::tr("not saved: Private mode is on. Turn it off to continue where you left off"), 1);
+    const double vol = num("volume", 80);
+    if (vol < 3) add(QObject::tr("Volume"), QObject::tr("saved at %1, so sound is nearly silent even though nothing is muted").arg(int(vol)), 1, true, "setVolume");
+    const bool safeLike = num("decode", 0) == 2 && !flag("glass", true) && flag("fsSafe", false);
+    if (flag("safeActive", false)) add(QObject::tr("Safe mode"), QObject::tr("on after crashes; your normal settings return by themselves after three clean runs"), 0);
+    else if (safeLike && num("crashStreak", 0) < 1) add(QObject::tr("Safe mode"), QObject::tr("software decoding, no glass and safe fullscreen are on although nothing crashed lately; they may be left over from an old safe mode"), 1, true, "restoreNormal");
+
+    // what is remembered versus what is on the disk
+    {
+        int gone = 0;
+        QStringList paths;
+        for (const auto& v : s.value("recentFolders").toArray()) { const QString p = v.toObject().value("p").toString(); if (looksLocalPath(p)) paths << p; }
+        for (const char* k : {"lastFolder", "pickerLast"}) { const QString p = s.value(QLatin1String(k)).toString(); if (looksLocalPath(p)) paths << p; }
+        for (const QString& p : paths) if (pathGone(p, true)) ++gone;
+        if (gone) add(QObject::tr("Saved folders"), QObject::tr("%1 remembered folder(s) no longer exist (drive unplugged or folder moved)").arg(gone), 1, true, "dropMissingFolders");
+        else add(QObject::tr("Saved folders"), QObject::tr("all still there"), 0);
+#ifdef Q_OS_WIN                                                         // the keys are lower-cased paths: only reliable where file names ignore case
+        const int rm = countMissingKeys(dataDir + "/resume.json");
+        if (rm > 0) add(QObject::tr("Resume points"), QObject::tr("%1 belong to files that no longer exist").arg(rm), 1, true, "dropMissingResume");
+#endif
+    }
+    {
+        QFile kf(dataDir + "/keymap.json");
+        if (kf.exists()) {
+            const bool ok = kf.open(QIODevice::ReadOnly) && QJsonDocument::fromJson(kf.readAll()).isObject();
+            add(QObject::tr("Shortcuts file"), ok ? QObject::tr("readable") : QObject::tr("damaged, so the default shortcuts are used (Settings → Shortcuts → Reset)"), ok ? 0 : 1);
+        }
+    }
+    // time-based logic
+    {
+        const qint64 now = QDateTime::currentSecsSinceEpoch();
+        const qint64 last = qint64(num("lastUpdateCheck", 0));
+        if (last > now + 3600) add(QObject::tr("Update clock"), QObject::tr("the last update check is dated in the future (the clock was set back)"), 1, true, "clearClock");
+        const QString skipped = s.value("skippedVersion").toString();
+        if (!skipped.isEmpty() && !Updater::isNewer(skipped, QStringLiteral(APP_VERSION))) add(QObject::tr("Skipped version"), QObject::tr("%1 is skipped but is not newer than the installed version").arg(skipped), 1, true, "clearSkipped");
+        if (num("updateAttempts", 0) > 0 && !QFile::exists(dataDir + "/tmp/update/pending.json")) add(QObject::tr("Update attempts"), QObject::tr("a counter is stuck without an update waiting"), 1, true, "clearUpdate");
+    }
+    // does the data folder really save? write, read back, compare
+    {
+        QElapsedTimer t; t.start();
+        const QString probe = dataDir + QStringLiteral("/.probe-%1").arg(QRandomGenerator::global()->generate(), 0, 16);
+        const QByteArray payload = QByteArray::number(QRandomGenerator::global()->generate64());
+        QString err;
+        {
+            QSaveFile w(probe);
+            if (!w.open(QIODevice::WriteOnly)) err = w.errorString();
+            else { w.write(payload); if (!w.commit()) err = w.errorString(); }
+        }
+        if (err.isEmpty()) { QFile r(probe); if (!r.open(QIODevice::ReadOnly) || r.readAll() != payload) err = QObject::tr("what was written did not read back the same"); }
+        QFile::remove(probe);
+        const qint64 ms = t.elapsed();
+        if (!err.isEmpty()) add(QObject::tr("Saving"), QObject::tr("the data folder does not save reliably: %1").arg(err), 2);
+        else if (ms > 800) add(QObject::tr("Saving"), QObject::tr("works, but slowly (%1 ms): a synced or network folder can delay changes").arg(ms), 1);
+        else add(QObject::tr("Saving"), QObject::tr("writes and reads back correctly (%1 ms)").arg(ms), 0);
+    }
+}
 
 // Starts the engine without a window or sound, reads its version, shuts it down. Proves libmpv loads and initialises.
 Check engineCheck() {
@@ -122,6 +220,7 @@ QVector<Check> runCore(const QString& dataDir, bool network, bool engine, bool b
         add(QObject::tr("Logs"), sizeText(logs), logs > 50ll * 1024 * 1024 ? 1 : 0, logs > 50ll * 1024 * 1024, "clearLogs");
         if (tmp > 100ll * 1024 * 1024) add(QObject::tr("Temporary files"), sizeText(tmp), 1, true, "clearTemp");
     }
+    logicChecks(dataDir, out);
     if (network) {                                                           // only a connection test: nothing is sent
         QTcpSocket s;
         s.connectToHost(QStringLiteral("github.com"), 443);
@@ -129,6 +228,48 @@ QVector<Check> runCore(const QString& dataDir, bool network, bool engine, bool b
         add(QObject::tr("Update server"), ok ? QObject::tr("github.com is reachable") : QObject::tr("github.com can't be reached; updates need it"), ok ? 0 : 1);
         s.abort();
     }
+    return out;
+}
+
+QVector<Check> runLogicCheck(const QString& exeIn, int timeoutMs) {
+    QVector<Check> out;
+    const QString exe = exeIn.isEmpty() ? QCoreApplication::applicationFilePath() : exeIn;
+    QTemporaryDir tmp;
+    if (!tmp.isValid()) { out.push_back({QObject::tr("Logic check"), QObject::tr("couldn't create a temporary folder"), 2, false, {}}); return out; }
+    const QString data = tmp.path() + "/data", media = tmp.path() + "/media";
+    QDir().mkpath(data); QDir().mkpath(media);
+    QStringList files;
+    for (const char* n : {"logic-a.wav", "logic-b.wav"}) {                         // 20 s of a quiet tone each: 8 kHz, mono, 16 bit
+        QByteArray pcm(8000 * 2 * 20, '\0'), h;
+        for (int i = 0; i < 8000 * 20; ++i) { const qint16 v = qint16(2000.0 * ((i / 18) % 2 ? 1 : -1)); pcm[2 * i] = char(v & 0xff); pcm[2 * i + 1] = char((v >> 8) & 0xff); }
+        auto le32 = [&h](quint32 v) { for (int i = 0; i < 4; ++i) h.append(char((v >> (8 * i)) & 0xff)); };
+        auto le16 = [&h](quint16 v) { h.append(char(v & 0xff)); h.append(char(v >> 8)); };
+        h.append("RIFF"); le32(36 + pcm.size()); h.append("WAVEfmt "); le32(16); le16(1); le16(1); le32(8000); le32(16000); le16(2); le16(16); h.append("data"); le32(pcm.size());
+        QFile w(media + "/" + QString::fromLatin1(n));
+        if (!w.open(QIODevice::WriteOnly)) { out.push_back({QObject::tr("Logic check"), QObject::tr("couldn't write a test file"), 2, false, {}}); return out; }
+        w.write(h); w.write(pcm);
+        files << w.fileName();
+    }
+    QProcess p;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert("KINOZ_SILENT", "1"); env.insert("KINOZ_OFFSCREEN", "1"); env.insert("KINOZ_DATA_DIR", data);
+    p.setProcessEnvironment(env);
+    p.setProgram(exe);
+    p.setArguments(QStringList{QStringLiteral("--selftest"), QStringLiteral("--lite")} + files);
+    QElapsedTimer t; t.start();
+    p.start();
+    if (!p.waitForStarted(8000)) { out.push_back({QObject::tr("Logic check"), QObject::tr("couldn't start the test copy of kinoz"), 2, false, {}}); return out; }
+    if (!p.waitForFinished(timeoutMs)) { p.kill(); p.waitForFinished(3000); out.push_back({QObject::tr("Logic check"), QObject::tr("did not finish in time"), 2, false, {}}); return out; }
+    QFile rep(data + "/logs/selftest.txt");
+    if (!rep.open(QIODevice::ReadOnly)) { out.push_back({QObject::tr("Logic check"), QObject::tr("the test produced no report (exit code %1)").arg(p.exitCode()), 2, false, {}}); return out; }
+    int pass = 0, fail = 0; bool done = false;
+    for (const QString& line : QString::fromUtf8(rep.readAll()).split('\n')) {
+        if (line.startsWith(QLatin1String("PASS  "))) ++pass;
+        else if (line.startsWith(QLatin1String("FAIL  "))) { ++fail; out.push_back({QObject::tr("Failed step"), line.mid(6).section(QStringLiteral("   ["), 0, 0), 2, false, {}}); }
+        else if (line.startsWith(QLatin1String("DONE"))) done = true;
+    }
+    const QString summary = QObject::tr("%1 of %2 steps passed in %3 s").arg(pass).arg(pass + fail).arg(t.elapsed() / 1000);
+    out.push_front({QObject::tr("Logic check"), done ? summary : summary + QObject::tr(" (the test ended early)"), fail || !done ? 2 : 0, false, {}});
     return out;
 }
 
@@ -146,7 +287,37 @@ void applyCoreFix(const QString& id, const QString& dataDir) {
         QSaveFile out(p);
         if (out.open(QIODevice::WriteOnly)) { out.write(QJsonDocument(o).toJson(QJsonDocument::Compact)); out.commit(); }
     };
-    if (id == "restoreSettings") {
+    auto editJsonFile = [&](const QString& name, const std::function<void(QJsonObject&)>& fn) {
+        const QString p = dataDir + "/" + name;
+        QFile f(p); QJsonObject o;
+        if (!f.open(QIODevice::ReadOnly)) return;
+        o = QJsonDocument::fromJson(f.readAll()).object(); f.close();
+        fn(o);
+        QSaveFile out(p);
+        if (out.open(QIODevice::WriteOnly)) { out.write(QJsonDocument(o).toJson(QJsonDocument::Compact)); out.commit(); }
+    };
+    if (id == "dropMute") editSettings([](QJsonObject& o) { o.remove("muted"); });
+    else if (id == "setVolume") editSettings([](QJsonObject& o) { o.insert("volume", 70); });
+    else if (id == "restoreNormal") editSettings([](QJsonObject& o) {
+        const QJsonObject prev = o.value("safePrev").toObject();
+        o.insert("decode", prev.value("decode").toInt(0)); o.insert("glass", prev.value("glass").toBool(true)); o.insert("fsSafe", prev.value("fsSafe").toBool(false));
+        o.remove("safePrev"); o.remove("safeActive"); o.remove("safeClean"); o.remove("crashStreak");
+    });
+    else if (id == "clearClock") editSettings([](QJsonObject& o) { o.remove("lastUpdateCheck"); });
+    else if (id == "clearSkipped") editSettings([](QJsonObject& o) { o.remove("skippedVersion"); });
+    else if (id == "dropMissingFolders") editSettings([](QJsonObject& o) {
+        QJsonArray keep;
+        for (const auto& v : o.value("recentFolders").toArray()) { const QString p = v.toObject().value("p").toString(); if (!looksLocalPath(p) || !pathGone(p, true)) keep.append(v); }
+        o.insert("recentFolders", keep);
+        for (const char* k : {"lastFolder", "pickerLast"}) { const QString p = o.value(QLatin1String(k)).toString(); if (looksLocalPath(p) && pathGone(p, true)) o.remove(QLatin1String(k)); }
+    });
+#ifdef Q_OS_WIN
+    else if (id == "dropMissingResume") editJsonFile(QStringLiteral("resume.json"), [](QJsonObject& o) {
+        const QStringList keys = o.keys();
+        for (const QString& k : keys) if (looksLocalPath(k) && pathGone(k, false)) o.remove(k);
+    });
+#endif
+    else if (id == "restoreSettings") {
         for (const char* n : {"settings.json", "resume.json", "marks.json", "music.json"}) {
             const QString p = dataDir + "/" + QString::fromLatin1(n);
             bool exists = false;
@@ -187,6 +358,7 @@ int runTextMode(const QStringList& args) {
 #endif
     const QString data = Paths::dataDir();
     QVector<Check> checks = runCore(data, true, true, true);
+    if (args.contains(QStringLiteral("--logic"))) checks += runLogicCheck();
     QTextStream out(stdout);
     out << "kinoz " << APP_VERSION << " health check (" << QDir::toNativeSeparators(data) << ")\n\n" << textReport(checks);
     if (args.contains(QStringLiteral("--fix"))) {

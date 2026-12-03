@@ -31,6 +31,7 @@ Nothing here talks to a server. It only deletes or avoids writing files on your 
 kinoz can check for updates. This is the only thing it ever sends over the network:
 
 - a plain `GET` to `https://api.github.com/repos/p4inz-code/kinoz/releases/latest` (or, when GitHub's API is rate limited, to `https://github.com/p4inz-code/kinoz/releases/latest`) and, if an update exists, a download from `github.com/p4inz-code/kinoz/releases`;
+- only when you press **Version history…** in Settings → About: a plain `GET` to `https://api.github.com/repos/p4inz-code/kinoz/releases` for the list of releases, and, when you pick one (or press **Repair kinoz**), the same kind of download as an update. Nothing about you is sent;
 - with a generic `User-Agent` of `kinoz/<version>`;
 - **no** user id, no file names, no usage data, no system information.
 

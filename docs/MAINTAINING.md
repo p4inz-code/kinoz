@@ -25,7 +25,7 @@ dist\app\kinoz.exe --selftest <a video of 10 seconds or more>
 dist\app\kinoz.exe --bench <a video>
 ```
 
-The self-test runs 140 checks and writes `data\logs\selftest.txt`. With a very short clip alone in its folder, four checks fail for that reason only: pause and resume race with the end of the clip, and thumbnails and the index need other files in the folder. The benchmark writes `data\logs\bench.txt` and prints PASS or FAIL against budgets (see [PERFORMANCE.md](PERFORMANCE.md)). `--shots <dir>` and `--installer-shots <dir>` render the screenshots; `scripts/refresh-visuals.ps1` runs them with generated demo media. `KINOZ_TEST_FULLSCREEN` and `KINOZ_TEST_HIRES` exist for the two tests that touch the real display or stress the GPU, and are off by default.
+The self-test runs about 150 checks and writes `data\logs\selftest.txt`. With a very short clip alone in its folder, four checks fail for that reason only: pause and resume race with the end of the clip, and thumbnails and the index need other files in the folder. The benchmark writes `data\logs\bench.txt` and prints PASS or FAIL against budgets (see [PERFORMANCE.md](PERFORMANCE.md)). `--shots <dir>` and `--installer-shots <dir>` render the screenshots; `scripts/refresh-visuals.ps1` runs them with generated demo media. `KINOZ_TEST_FULLSCREEN` and `KINOZ_TEST_HIRES` exist for the two tests that touch the real display or stress the GPU, and are off by default.
 
 ## Things that bit us
 
@@ -36,7 +36,11 @@ The self-test runs 140 checks and writes `data\logs\selftest.txt`. With a very s
 - **macOS link error.** Current macOS SDKs removed the `AGL` framework. `CMakeLists.txt` sets an empty `__opengl_agl_fw_path` and strips AGL from the Qt and mpv link metadata.
 - **Network paths.** Never call `QFileInfo::exists` or open a path that came from a playlist before checking it is local.
 - **Taskbar and the right-click menu.** The "Play with kinoz" entries use the classic registry verbs, which Windows 11 shows under "Show more options". The new top-level menu needs a packaged identity.
-- **Setup and a running app.** Setup closes a running kinoz that lives in the same folder (a polite close first, an end-process after six seconds), excluding itself.
+- **Setup and a running app.** Setup closes a running kinoz that lives in the same folder (a polite close first, an end-process after eight seconds), excluding itself. If it had to end the process it also deletes `running.marker`, so the next start does not count a crash.
+- **Setup test mode.** `kinoz.exe --installer --silent --test-root <name> --payload <folder> --dest <folder> --no-launch --result-file <file>` sends every registry write to `HKCU\Software\kinoz-test\<name>`, shortcuts and the log to `%TEMP%\kinoz-test-<name>`, and skips the Explorer notification. Never run setup in a way that touches the real keys while testing. `--allow-downgrade`, `--no-rightclick`, `--no-openwith` and `--desktop` are available too.
+- **The install record.** `install.json` in the install folder lists every installed file with its hash and every top-level name ever installed. Update removes files the new version dropped, and uninstall removes only names in the record and the manifest.
+- **Runtime DLLs.** `CMakeLists.txt` copies the Visual C++ runtime next to `kinoz.exe` from the compiler's redistributable folder (`VCToolsRedistDir`). `make-payload.ps1` refuses to pack without them. The old `vc_redist` fallback in setup stays only for payloads built by older versions.
+- **Inno Setup is pinned** in CI (`choco install innosetup --version 6.7.1`). The wrapper's exit code is the setup's exit code.
 - **CI queue.** The macOS runner can wait several minutes in GitHub's queue before the three-to-five minute build starts. That's normal.
 
 ## CI and releases

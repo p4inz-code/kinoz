@@ -19,5 +19,10 @@ An honest list of what isn't finished or hasn't been verified yet.
 | Music tab, playlist dialogs, update restart prompt | Built and checked by automated tests; not yet confirmed by eye on a real screen. |
 | Updates end to end | The download, verify, resume, retry, restart-or-later and apply-on-next-launch logic is tested on Windows. The in-app update on Linux (AppImage replaces itself) and macOS (app swapped from the disk image) is new and has not run on a real machine yet. If it fails you get a message in the app and the old version keeps working; please send a test report. |
 | Name in other languages | The interface is English only. |
+| Setup on a real PC | The whole setup life cycle (install, update, repair, downgrade guard, rollback, uninstall) is tested on a clean CI machine and locally in test mode. The first update from 0.4.x to 0.5.0 uses the old setup to apply the new one; it has not been watched on a real PC yet. |
+| Repair and version history | Built on the same verified download as an update. Not yet tried against a real older release on a real PC. |
+| Logic check | Uses a second invisible copy of kinoz and two generated sound files. On a CI machine without a GPU it only informs. |
+| Stale-data checks on macOS and Linux | The Doctor checks resume points for files that are gone only on Windows (the keys are lower-cased paths, which only match on a case-insensitive file system). |
+| Setup in OneDrive folders | A folder that OneDrive syncs can delay writes. The Doctor's save probe warns when saving is slow. Setup does not refuse such folders. |
 
 Found something not listed? [Open an issue](https://github.com/p4inz-code/kinoz/issues/new/choose).

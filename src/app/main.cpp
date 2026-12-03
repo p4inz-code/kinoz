@@ -3,6 +3,7 @@
 #include "core/Doctor.h"
 #include "core/JsonStore.h"
 #include "core/Log.h"
+#include "core/SafeMode.h"
 #include "core/Paths.h"
 #include "core/Updater.h"
 #include "installer/Installer.h"
@@ -27,6 +28,7 @@
 #include <exception>
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include <shobjidl.h>
 #include <dbghelp.h>
 static wchar_t g_dumpPath[MAX_PATH] = {};
 static LONG WINAPI crashFilter(EXCEPTION_POINTERS* ep) {
@@ -99,6 +101,9 @@ int main(int argc, char** argv) {
     QGuiApplication::setDesktopFileName(QStringLiteral("kinoz"));      // lets Wayland and the shell match the window to kinoz.desktop (icon, name)
 #endif
     if (Installer::wanted(app.arguments())) return Installer::run(app.arguments());      // our own setup wizard
+#ifdef Q_OS_WIN
+    SetCurrentProcessExplicitAppUserModelID(L"P4inz.kinoz");           // same identity as the Start Menu shortcut: one taskbar button, pins keep working
+#endif
     Paths::ensure();
     // `kinoz --doctor` (macOS, Linux) or `kinoz --doctor-text` (everywhere): a text health report; add --fix to repair the safe things.
     if (app.arguments().contains(QStringLiteral("--doctor-text")) || (app.arguments().contains(QStringLiteral("--doctor")) && !Installer::wanted(app.arguments())))
@@ -179,13 +184,7 @@ int main(int argc, char** argv) {
     const QString marker = Paths::dataDir() + QStringLiteral("/running.marker");
     bool safeMode = false;
     if (!stress) {
-        const bool crashed = QFile::exists(marker);
-        const int streak = crashed ? int(settings.num("crashStreak", 0)) + 1 : 0;
-        settings.set("crashStreak", streak);
-        if (streak >= 2) {
-            safeMode = true;
-            settings.set("decode", 2); settings.set("glass", false); settings.set("fsSafe", true);
-        }
+        safeMode = SafeMode::onStart(&settings, QFile::exists(marker));
         QFile m(marker);
         if (m.open(QIODevice::WriteOnly)) m.write("1");
     }

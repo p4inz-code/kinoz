@@ -444,6 +444,7 @@ const Cmd kCmds[] = {
     {"uninstall", "Uninstall kinoz…", "", Icon::Trash, "remove delete uninstall data"},
 #endif
     {"healthcheck", "Health check: copy a report", "", Icon::Settings, "doctor diagnose repair fix problem"},
+    {"logiccheck", "Logic check: test the main features", "", Icon::Settings, "doctor test verify logic self-test"},
     {"zoomreset", "Fit to window", "0", Icon::Search, "zoom reset"},{"subcycle", "Next subtitle track", "V", Icon::Subtitles, "captions cc"}, {"quit", "Quit", "Ctrl+Q", Icon::Close, "exit close"}};
 }
 

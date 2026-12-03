@@ -8,7 +8,9 @@ $zip   = Join-Path $Root "dist\payload.zip"
 if (-not (Test-Path "$app\kinoz.exe")) { throw "dist\app\kinoz.exe not found - build first" }
 if (Test-Path $stage) { cmd /c rmdir /s /q "$stage" }
 New-Item -ItemType Directory -Force $stage | Out-Null
-robocopy $app $stage /E /XD data /XF *.pdb *.ilk unins*.exe unins*.dat /NFL /NDL /NJH /NJS /NP | Out-Null
+# The Visual C++ runtime DLLs travel with the app (see CMakeLists.txt), so the separate redistributable installer is left out.
+if (-not (Test-Path "$app\vcruntime140.dll") -or -not (Test-Path "$app\msvcp140.dll")) { throw "app-local Visual C++ runtime missing in dist\app - rebuild with the compiler environment loaded" }
+robocopy $app $stage /E /XD data .kz-stage /XF *.pdb *.ilk unins*.exe unins*.dat vc_redist*.exe install.json *.kz-old *.part /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "copy failed ($LASTEXITCODE)" }
 # manifest.json: every file with its size and SHA-256 (the setup and the Doctor verify against it)
 $ver = ([regex]::Match((Get-Content "$Root\CMakeLists.txt" -Raw), 'project\(\S+\s+VERSION\s+([0-9.]+)')).Groups[1].Value

@@ -14,7 +14,7 @@ permissions:
 
 env:
   QT_VERSION: 6.8.3
-  APP_VERSION: 0.4.0
+  APP_VERSION: 0.5.0
   MPV_TAG: '20261111'
   MPV_ASSET: mpv-dev-x86_64-20261111-git-bcde6b93cc.7z
   MPV_SHA256: 273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452
@@ -56,11 +56,31 @@ jobs:
       - name: Installer
         shell: pwsh
         run: |
-          choco install innosetup -y --no-progress
+          choco install innosetup --version 6.7.1 -y --no-progress     # pinned: the wrapper is built the same way every time
           .\scripts\make-payload.ps1
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\installer.iss
           $f = Get-ChildItem dist\installer\kinoz-Setup-*.exe | Select-Object -First 1
           (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower() + "  " + $f.Name | Set-Content "$($f.FullName).sha256"
+
+      # HARD GATE. The release job needs this job, so a failure here means no release. The real Setup.exe and the real kinoz.exe run
+      # the whole life cycle on this disposable runner in test mode (registry under HKCU\Software\kinoz-test, a throwaway folder):
+      # clean install, update with orphan removal and remembered choices, downgrade guard, damaged setup files, a locked file rolled
+      # back, repair, destination rules, the single-file wrapper's options and exit codes, and uninstall that keeps what is not ours.
+      - name: Installer life cycle (hard gate)
+        shell: pwsh
+        run: .\scripts\test-installer.ps1 -Setup "dist\installer\kinoz-Setup-${{ env.APP_VERSION }}.exe"
+
+      # The Doctor's logic check (play, pause, seek, volume, mute and its memory, speed, shuffle, repeat, next, skip) on the built app.
+      # A runner has no GPU or sound device, so this one only informs.
+      - name: Logic check of the built app (informational)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:KINOZ_SILENT = '1'; $env:KINOZ_OFFSCREEN = '1'
+          $env:KINOZ_DATA_DIR = Join-Path $env:RUNNER_TEMP 'kdata'
+          .\dist\app\kinoz.exe --doctor-text --logic | Out-Host
+          Start-Sleep -Seconds 1
+          if (Test-Path "$env:KINOZ_DATA_DIR\logs\doctor.txt") { Get-Content "$env:KINOZ_DATA_DIR\logs\doctor.txt" }
 
       - uses: actions/upload-artifact@v7
         with:
@@ -148,6 +168,10 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE=1 KINOZ_SILENT=1 KINOZ_DATA_DIR="$RUNNER_TEMP/kdata" timeout 240 xvfb-run -a dist/app/kinoz --selftest clip.mp4 || true
           cat "$RUNNER_TEMP/kdata/logs/selftest.txt" 2>/dev/null | tail -60 || true
           echo "--- app.log ---"; tail -30 "$RUNNER_TEMP/kdata/logs/app.log" 2>/dev/null || true
+      - name: Persistence test (mute and saved state across real restarts, informational)
+        continue-on-error: true
+        run: |
+          LIBGL_ALWAYS_SOFTWARE=1 timeout 300 xvfb-run -a pwsh scripts/test-persistence.ps1 -Exe "$PWD/dist/app/kinoz" -Clip "$PWD/clip.mp4" -StartWaitSec 8
       - name: Package (AppImage)
         run: |
           mkdir -p tools && cd tools

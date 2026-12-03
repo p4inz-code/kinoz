@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.21)
 set(APP_NAME "kinoz" CACHE STRING "Display name of the app")
 set(APP_EXE  "kinoz" CACHE STRING "Executable base name")
 
-project(${APP_EXE} VERSION 0.4.0 LANGUAGES CXX)
+project(${APP_EXE} VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -161,10 +161,31 @@ add_custom_command(TARGET ${APP_EXE} POST_BUILD
 
 if(WIN32)
   get_filename_component(QT_BIN "${Qt6_DIR}/../../../bin" ABSOLUTE)
+  # kinoz carries its own copy of the Visual C++ runtime (app-local, allowed by Microsoft's redistribution terms), so it starts on a PC
+  # that never installed it and the setup needs no separate runtime installer. Looked up next to the compiler that built it.
+  set(KZ_CRT_DIRS "")
+  if(DEFINED ENV{VCToolsRedistDir})
+    file(GLOB KZ_CRT_DIRS "$ENV{VCToolsRedistDir}/x64/Microsoft.VC*.CRT")
+  endif()
+  if(NOT KZ_CRT_DIRS AND DEFINED ENV{VCINSTALLDIR})
+    file(GLOB KZ_CRT_DIRS "$ENV{VCINSTALLDIR}/Redist/MSVC/*/x64/Microsoft.VC*.CRT")
+  endif()
+  set(KZ_CRT_COPY "")
+  set(KZ_DEPLOY_FLAGS "")
+  if(KZ_CRT_DIRS)
+    list(SORT KZ_CRT_DIRS)
+    list(GET KZ_CRT_DIRS -1 KZ_CRT_DIR)
+    message(STATUS "App-local Visual C++ runtime from ${KZ_CRT_DIR}")
+    set(KZ_CRT_COPY COMMAND "${CMAKE_COMMAND}" -DSRC=${KZ_CRT_DIR} -DDST=$<TARGET_FILE_DIR:${APP_EXE}> -P "${CMAKE_SOURCE_DIR}/cmake/copy-crt.cmake")
+    set(KZ_DEPLOY_FLAGS --no-compiler-runtime)
+  else()
+    message(WARNING "Visual C++ runtime folder not found: falling back to the redistributable installer")
+  endif()
   add_custom_command(TARGET ${APP_EXE} POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MPV_DIR}/libmpv-2.dll" "$<TARGET_FILE_DIR:${APP_EXE}>"
-    COMMAND "${QT_BIN}/windeployqt.exe" --no-translations --no-system-d3d-compiler --no-opengl-sw
+    COMMAND "${QT_BIN}/windeployqt.exe" --no-translations --no-system-d3d-compiler --no-opengl-sw ${KZ_DEPLOY_FLAGS}
             --no-quick-import --skip-plugin-types qmltooling,generic,networkinformation
             "$<TARGET_FILE:${APP_EXE}>"
-    COMMENT "Deploying Qt + libmpv next to the exe")
+    ${KZ_CRT_COPY}
+    COMMENT "Deploying Qt + libmpv + runtime next to the exe")
 endif()
