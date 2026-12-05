@@ -80,6 +80,28 @@ public static class KzStack {
         $files = @(); try { $files = @($p.Modules | ForEach-Object { $_.FileName }) } catch {}
         Write-Host "        modules: $((($files | ForEach-Object { Split-Path -Leaf $_ }) -join ' '))"
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        if ($env:GITHUB_ACTIONS -eq 'true' -and $file -like '*kinoz.exe' -and -not $script:experimented) {
+            $script:experimented = $true
+            Write-Host "        EXPERIMENTS (the same program started in other ways, 20 s each):"
+            $copy = Join-Path $env:RUNNER_TEMP 'kz-copy'; Remove-Item $copy -Recurse -Force -ErrorAction SilentlyContinue
+            Copy-Item (Split-Path -Parent $file) $copy -Recurse
+            $tests = @(
+                @{ n = 'copied to the runner temp folder, hidden'; f = (Join-Path $copy 'kinoz.exe'); a = @('--doctor-text'); st = 'Hidden'; env = @{} },
+                @{ n = 'same folder, normal window style'; f = $file; a = @('--doctor-text'); st = 'Normal'; env = @{} },
+                @{ n = 'minimal platform forced'; f = $file; a = @('--doctor-text'); st = 'Hidden'; env = @{ QT_QPA_PLATFORM = 'minimal' } },
+                @{ n = 'with the silent/off-screen test switches'; f = $file; a = @('--doctor-text'); st = 'Hidden'; env = @{ KINOZ_SILENT = '1'; KINOZ_OFFSCREEN = '1' } }
+            )
+            foreach ($t in $tests) {
+                foreach ($k in $t.env.Keys) { Set-Item "Env:$k" $t.env[$k] }
+                $env:KINOZ_BREADCRUMB = Join-Path $Work 'bc-exp.txt'; Remove-Item $env:KINOZ_BREADCRUMB -ErrorAction SilentlyContinue
+                $q = Start-Process -FilePath $t.f -ArgumentList $t.a -PassThru -WindowStyle $t.st
+                $done = $q.WaitForExit(20000)
+                $trail = if (Test-Path $env:KINOZ_BREADCRUMB) { (Get-Content $env:KINOZ_BREADCRUMB) -join ' | ' } else { 'no trail' }
+                Write-Host "          $($t.n): $(if ($done) { "ended, exit code $($q.ExitCode)" } else { 'STILL STUCK' }); $trail"
+                if (-not $done) { Stop-Process -Id $q.Id -Force -ErrorAction SilentlyContinue }
+                foreach ($k in $t.env.Keys) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+            }
+        }
         throw "$(Split-Path -Leaf $file) hung"
     }
     return $p
