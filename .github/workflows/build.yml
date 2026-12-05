@@ -106,7 +106,11 @@ jobs:
           arch: clang_64
           cache: true
       - name: Dependencies
-        run: brew install mpv pkg-config dylibbundler
+        run: |
+          brew install mpv pkg-config dylibbundler
+          # mpv.pc names libraries that Homebrew keeps out of the default search path (libarchive is one): add every dependency's pkgconfig folder
+          P=""; for f in $(brew deps --installed mpv); do d="$(brew --prefix "$f")/lib/pkgconfig"; [ -d "$d" ] && P="$P:$d"; done
+          echo "PKG_CONFIG_PATH=${P#:}:${PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
       - name: Build
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

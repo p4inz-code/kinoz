@@ -28,6 +28,38 @@ function RunProc($file, $argList, [int]$limit = 60, $style = 'Hidden') {
         $p.Refresh()
         Write-Host "        window title: '$($p.MainWindowTitle)', responding: $($p.Responding), cpu: $($p.TotalProcessorTime), threads: $($p.Threads.Count)"
         try { $m = @($p.Modules | ForEach-Object { $_.ModuleName }); Write-Host "        $($m.Count) modules, last: $(($m | Select-Object -Last 12) -join ', ')" } catch { Write-Host "        modules: $_" }
+        # where is every thread waiting? (return addresses found on each stack, as module+offset: a poor man's call stack)
+        try {
+            Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public static class KzStack {
+  [DllImport("kernel32")] static extern IntPtr OpenThread(uint a, bool i, uint id);
+  [DllImport("kernel32")] static extern IntPtr OpenProcess(uint a, bool i, int pid);
+  [DllImport("kernel32")] static extern uint SuspendThread(IntPtr h);
+  [DllImport("kernel32")] static extern bool GetThreadContext(IntPtr h, IntPtr c);
+  [DllImport("kernel32")] static extern bool ReadProcessMemory(IntPtr p, IntPtr a, byte[] b, int n, out int r);
+  public static ulong[] Sample(int pid, int tid) {
+    IntPtr ht = OpenThread(0x1A, false, (uint)tid), hp = OpenProcess(0x10, false, pid);
+    if (ht == IntPtr.Zero || hp == IntPtr.Zero) return new ulong[0];
+    SuspendThread(ht);
+    IntPtr raw = Marshal.AllocHGlobal(1232 + 32); long al = (raw.ToInt64() + 15) & ~15L; IntPtr c = new IntPtr(al);
+    for (int i = 0; i < 1232; i += 8) Marshal.WriteInt64(c, i, 0);
+    Marshal.WriteInt32(c, 0x30, 0x100003);
+    if (!GetThreadContext(ht, c)) return new ulong[0];
+    ulong rip = (ulong)Marshal.ReadInt64(c, 0xF8), rsp = (ulong)Marshal.ReadInt64(c, 0x98);
+    byte[] b = new byte[8192]; int n; ReadProcessMemory(hp, new IntPtr((long)rsp), b, b.Length, out n);
+    ulong[] r = new ulong[1 + n / 8]; r[0] = rip; for (int i = 0; i + 8 <= n; i += 8) r[1 + i / 8] = BitConverter.ToUInt64(b, i);
+    return r;
+  }
+}
+"@
+            $mods = @($p.Modules | ForEach-Object { [pscustomobject]@{ N = $_.ModuleName; B = [uint64]$_.BaseAddress.ToInt64(); S = [uint64]$_.ModuleMemorySize } })
+            foreach ($t in $p.Threads) {
+                $v = [KzStack]::Sample($p.Id, $t.Id); $hits = New-Object System.Collections.ArrayList
+                foreach ($a in $v) { foreach ($m in $mods) { if ($a -ge $m.B -and $a -lt ($m.B + $m.S)) { [void]$hits.Add(('{0}+0x{1:x}' -f $m.N, ($a - $m.B))); break } } }
+                Write-Host "        thread $($t.Id) ($($t.ThreadState)/$($t.WaitReason)): $(($hits | Select-Object -First 18) -join '  <  ')"
+            }
+        } catch { Write-Host "        stack sample failed: $_" }
         Write-Host "        its setup log:"
         Get-Content (Join-Path $testTmp 'kinoz-setup.log') -Tail 40 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "        $_" }
         Get-ChildItem $testTmp -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "        in test folder: $($_.Name)" }
