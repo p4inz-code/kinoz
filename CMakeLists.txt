@@ -181,11 +181,17 @@ if(WIN32)
   else()
     message(WARNING "Visual C++ runtime folder not found: falling back to the redistributable installer")
   endif()
+  # Qt's screenless platform: a silent setup (updates, scripts, CI) runs on it, so it needs no screen or graphics driver.
+  set(KZ_MINIMAL_COPY)
+  if(EXISTS "${QT_BIN}/../plugins/platforms/qminimal.dll")
+    set(KZ_MINIMAL_COPY COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${QT_BIN}/../plugins/platforms/qminimal.dll" "$<TARGET_FILE_DIR:${APP_EXE}>/platforms")
+  endif()
   add_custom_command(TARGET ${APP_EXE} POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MPV_DIR}/libmpv-2.dll" "$<TARGET_FILE_DIR:${APP_EXE}>"
     COMMAND "${QT_BIN}/windeployqt.exe" --no-translations --no-system-d3d-compiler --no-opengl-sw ${KZ_DEPLOY_FLAGS}
             --no-quick-import --skip-plugin-types qmltooling,generic,networkinformation
             "$<TARGET_FILE:${APP_EXE}>"
     ${KZ_CRT_COPY}
+    ${KZ_MINIMAL_COPY}
     COMMENT "Deploying Qt + libmpv + runtime next to the exe")
 endif()

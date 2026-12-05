@@ -33,15 +33,15 @@ try {
     Send 'mute'
     $b.Kill(); $b.WaitForExit()                      # no clean exit: a crash, Task Manager, a power cut
     Check ((Prop (Settings) 'muted') -eq $true) "a mute survives the process being killed right after"
-    "flow 3: Clean identity on close forgets it, and says so"
+    "flow 3: Clean identity on close still keeps the mute"
     $s = Settings
     $o = @{}; foreach ($n in $s.PSObject.Properties.Name) { $o[$n] = $s.$n }
     $o['forgetOnExit'] = $true
     [IO.File]::WriteAllText((Join-Path $data 'settings.json'), ($o | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
     $c = Start-Kinoz
-    Check ((LogText) -match 'Clean identity on close is on') "the log says why the mute will not be kept"
+    Check ((LogText) -match 'check after the first file loaded: saved=muted, engine=muted') "it starts muted even with Clean identity on close"
     Quit-Kinoz $c
-    Check ($null -eq (Prop (Settings) 'muted')) "the mute is forgotten at close, as that setting promises"
+    Check ((Prop (Settings) 'muted') -eq $true) "the mute is still saved after a close that cleans the history"
 }
 finally {
     Get-Process -Name kinoz -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | ForEach-Object { try { $_.Kill() } catch {} }

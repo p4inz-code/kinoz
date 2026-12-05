@@ -89,7 +89,7 @@ SettingsPage::SettingsPage(JsonStore* set, const QHash<QString, QString>& keys, 
     addSwitch(Playback, "autoplayNext", true, tr("Play next automatically"), tr("Move on to the next item when one ends"));
     addSwitch(Playback, "siblings", true, tr("Queue the whole folder"), tr("Opening one file lines up the others beside it"));
     addSwitch(Playback, "gapless", true, tr("Gapless songs"), tr("Songs follow each other without a pause"));
-    addSwitch(Playback, "rememberMute", true, tr("Remember mute"), tr("Quit muted, start muted. Clean identity resets it"));
+    addSwitch(Playback, "rememberMute", true, tr("Remember mute"), tr("Quit muted, start muted"));
     addSwitch(Playback, "normalize", false, tr("Normalize loudness"), tr("Even out quiet and loud tracks"));
     addSeg(Playback, "defaultSpeed", {tr("0.75×"), tr("1×"), tr("1.25×"), tr("1.5×")}, {0.75, 1.0, 1.25, 1.5}, 1.0, tr("Starting speed"), tr("Speed used when a file starts"));
     {   // Skip step: the two skip buttons and J / L. 5, 10, 15 or any number you like.
@@ -135,7 +135,6 @@ void SettingsPage::addSwitch(Page p, const QString& key, bool def, const QString
 
 QString SettingsPage::muteNote() const {
     if (!m_set->flag("rememberMute", true)) return tr("Off: kinoz always starts with sound");
-    if (m_set->flag("forgetOnExit", false)) return tr("Not kept: Clean identity on close forgets it every time");
     return tr("Kept: quit muted, start muted");
 }
 

@@ -76,9 +76,7 @@ void logicChecks(const QString& dataDir, QVector<Check>& out) {
     auto num = [&](const char* k, double def) { return s.contains(QLatin1String(k)) ? s.value(QLatin1String(k)).toDouble(def) : def; };
 
     // settings that cancel each other
-    if (flag("rememberMute", true) && flag("forgetOnExit", false))
-        add(QObject::tr("Remember mute"), QObject::tr("it is forgotten at every close, because Clean identity on close is on. Turn one of them off"), 1);
-    else if (!flag("rememberMute", true) && s.contains(QLatin1String("muted")))
+    if (!flag("rememberMute", true) && s.contains(QLatin1String("muted")))
         add(QObject::tr("Remember mute"), QObject::tr("an old saved mute is lying around while the switch is off"), 1, true, "dropMute");
     else add(QObject::tr("Remember mute"), QObject::tr("works as set"), 0);
     if (flag("resume", true) && flag("privateMode", false)) add(QObject::tr("Resume points"), QObject::tr("not saved: Private mode is on. Turn it off to continue where you left off"), 1);

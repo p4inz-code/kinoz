@@ -198,8 +198,7 @@ MainWindow::MainWindow(JsonStore* settings, JsonStore* resume) : QWidget(nullptr
         m_mpv->setVolume(m_set->num("volume", 80));
         Log::info("engine", QStringLiteral("libmpv %1 ready").arg(m_mpv->getProp("mpv-version").toString()));
         const bool wantMute = m_set->flag("rememberMute", true) && m_set->flag("muted", false);
-        Log::info("mute", QStringLiteral("start: remember=%1 saved=%2%3").arg(m_set->flag("rememberMute", true) ? "on" : "off").arg(m_set->flag("muted", false) ? "muted" : "not muted")
-                              .arg(m_set->flag("forgetOnExit", false) ? " (Clean identity on close is on: it is forgotten at every close)" : ""));
+        Log::info("mute", QStringLiteral("start: remember=%1 saved=%2").arg(m_set->flag("rememberMute", true) ? "on" : "off").arg(m_set->flag("muted", false) ? "muted" : "not muted"));
         if (wantMute) m_mpv->setMute(true);                                       // the last session ended muted
         m_muteRestored = true;
         m_muteVerify = wantMute;                                                  // the engine can reset it while the first file loads: look again then
@@ -1294,8 +1293,7 @@ void MainWindow::cleanIdentity(bool announce) {
     m_side->clearMusicIndex();
     wipeLogs();
     m_set->remove("lastFolder");
-    if (m_set->has("muted")) Log::info("mute", QStringLiteral("saved mute cleared by Clean identity"));
-    m_set->remove("muted");                                                       // a remembered mute is part of "what you did last time"
+    // The saved mute is deliberately kept: it is a sound preference like the volume, not something you watched.
     Handoff::erase(m_set);
     m_set->remove("recentFolders"); m_set->remove("pickerLast"); m_counts->clear();                  // which folders you played is history too
     refreshStartFolders();
@@ -1945,10 +1943,12 @@ void MainWindow::runSelfTest() {
         privacyAction("clearRecent"); privacyAction("clearResume"); privacyAction("clearMarks"); },
       [this] { return m_ctl->recent().isEmpty() && m_ctl->reviewState(m_ctl->path()) == 0 && !m_resume->has(m_ctl->path().toLower()); }, 200);
     S("clean identity wipes everything it promises", [this] {
-        m_ctl->markSeen(m_ctl->path(), 0.6); m_set->set("lastFolder", QStringLiteral("X:/somewhere")); m_set->set("muted", true);
+        m_ctl->markSeen(m_ctl->path(), 0.6); m_set->set("lastFolder", QStringLiteral("X:/somewhere"));
         QFile f(Paths::logsDir() + QStringLiteral("/old-crash.dmp")); f.open(QIODevice::WriteOnly); f.write("x"); f.close();
         cleanIdentity(false); },
       [this] { return m_ctl->recent().isEmpty() && m_ctl->watched(m_ctl->path()) == 0.0 && !m_set->has("lastFolder") && !m_set->has("muted") && !QFile::exists(Paths::logsDir() + QStringLiteral("/old-crash.dmp")) && !QFile::exists(Paths::dataDir() + QStringLiteral("/music.json")); }, 300);
+    S("clean identity keeps a saved mute", [this] { m_set->set("rememberMute", true); m_set->set("muted", true); cleanIdentity(false); },
+      [this] { const bool ok = m_set->flag("muted", false); m_set->remove("muted"); return ok; }, 100);
     S("--wipe style cleanup leaves settings and playlists alone", [this] { Playlists::save(QStringLiteral("keepme"), {m_ctl->path()}); cleanIdentity(false); },
       [this] { const bool ok = Playlists::exists(QStringLiteral("keepme")) && m_set->has("decode"); Playlists::remove(QStringLiteral("keepme")); return ok; }, 200);
 
@@ -2259,13 +2259,13 @@ void MainWindow::runSelfTest() {
         }, [this] { const bool ok = m_logicSeen.contains(QStringLiteral("mute-mismatch")) && m_logicSeen.size() == int(m_selfPos) && m_selfPos >= 1; m_set->remove("muted"); return ok; }, 50);
         S("doctor: setting conflicts and stale data are found, explained and fixed", [this] {
             QTemporaryDir td; QJsonObject o;
-            o["rememberMute"] = true; o["forgetOnExit"] = true; o["volume"] = 1; o["lastUpdateCheck"] = double(QDateTime::currentSecsSinceEpoch() + 90 * 86400);
+            o["rememberMute"] = false; o["muted"] = true; o["volume"] = 1; o["lastUpdateCheck"] = double(QDateTime::currentSecsSinceEpoch() + 90 * 86400);
             o["decode"] = 2; o["glass"] = false; o["fsSafe"] = true; o["crashStreak"] = 0; o["skippedVersion"] = "0.0.1";
             o["recentFolders"] = QJsonArray{QJsonObject{{"p", QDir::tempPath() + "/kinoz-no-such-folder"}}};
             { QFile f(td.path() + "/settings.json"); f.open(QIODevice::WriteOnly); f.write(QJsonDocument(o).toJson()); }
             auto find = [](const QVector<Doctor::Check>& v, const QString& name) { for (const auto& c : v) if (c.name == name) return c; return Doctor::Check{}; };
             const auto a = Doctor::runCore(td.path(), false, false, false);
-            const bool found = find(a, tr("Remember mute")).state == 1 && !find(a, tr("Remember mute")).fixable
+            const bool found = find(a, tr("Remember mute")).fix == QLatin1String("dropMute")
                             && find(a, tr("Volume")).fix == QLatin1String("setVolume") && find(a, tr("Update clock")).fix == QLatin1String("clearClock")
                             && find(a, tr("Safe mode")).fix == QLatin1String("restoreNormal") && find(a, tr("Skipped version")).fix == QLatin1String("clearSkipped")
                             && find(a, tr("Saved folders")).fix == QLatin1String("dropMissingFolders") && find(a, tr("Saving")).state == 0;
@@ -2274,7 +2274,7 @@ void MainWindow::runSelfTest() {
             bool clean = true; for (const auto& c : b) if (c.state > 0 && c.fixable) clean = false;
             QFile f(td.path() + "/settings.json"); f.open(QIODevice::ReadOnly);
             const QJsonObject r = QJsonDocument::fromJson(f.readAll()).object();
-            m_selfOk = found && clean && r.value("volume").toInt() == 70 && r.value("glass").toBool() && r.value("decode").toInt() == 0 && !r.contains("skippedVersion") && r.value("recentFolders").toArray().isEmpty();
+            m_selfOk = found && clean && r.value("volume").toInt() == 70 && r.value("glass").toBool() && r.value("decode").toInt() == 0 && !r.contains("skippedVersion") && !r.contains("muted") && r.value("recentFolders").toArray().isEmpty();
         }, [this] { return m_selfOk; }, 50);
         S("safe mode: rescue after two crashes, normal settings back after three clean runs", [this] {
             QTemporaryDir td; JsonStore js(td.path() + "/s.json");

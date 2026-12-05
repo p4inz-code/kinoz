@@ -14,6 +14,7 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLocalServer>
@@ -90,7 +91,28 @@ int main(int argc, char** argv) {
     QSurfaceFormat::setDefaultFormat(fmt);
     QApplication::setAttribute(Qt::AA_UseDesktopOpenGL);
 
+#ifdef Q_OS_WIN
+    // A silent setup (updates, scripts, the CI test) shows nothing, so it must not depend on a screen or a graphics driver:
+    // it runs on Qt's "minimal" platform. The variable is removed again below so the player it starts is not affected.
+    bool silentSetup = false;
+    {
+        bool silent = false, setupMode = false;
+        for (int i = 1; i < argc; ++i) {
+            const QByteArray a(argv[i]);
+            if (a == "--silent") silent = true;
+            if (a == "--installer" || a == "--uninstall" || a == "--doctor") setupMode = true;
+        }
+        wchar_t exePath[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        const QString plugin = QFileInfo(QString::fromWCharArray(exePath)).absolutePath() + QStringLiteral("/platforms/qminimal.dll");
+        silentSetup = silent && setupMode && qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM") && QFileInfo::exists(plugin);   // only when the plugin is there: never risk a silent update
+        if (silentSetup) qputenv("QT_QPA_PLATFORM", "minimal");
+    }
+#endif
     QApplication app(argc, argv);
+#ifdef Q_OS_WIN
+    if (silentSetup) qunsetenv("QT_QPA_PLATFORM");
+#endif
     std::setlocale(LC_NUMERIC, "C");                                  // libmpv refuses to start under a locale with a decimal comma
     app.setApplicationName(QStringLiteral(APP_NAME));
     app.setOrganizationName(QStringLiteral("local"));

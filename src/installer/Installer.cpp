@@ -1142,9 +1142,8 @@ bool wanted(const QStringList& args) {
 }
 
 int run(const QStringList& args) {
-    Theme::i().loadFonts();
-    Theme::i().setMotionMode(0);
     const bool silent = args.contains(QStringLiteral("--silent"));
+    if (!silent) { Theme::i().loadFonts(); Theme::i().setMotionMode(0); }     // a silent setup has no window, so it does not touch fonts or graphics
     const bool noLaunch = args.contains(QStringLiteral("--no-launch"));
     const bool installerMode = args.contains(QStringLiteral("--installer")) || args.contains(QStringLiteral("--installer-shots"));
     auto arg = [&](const char* name) { const int i = args.indexOf(QString::fromLatin1(name)); return (i >= 0 && i + 1 < args.size()) ? args.at(i + 1) : QString(); };
