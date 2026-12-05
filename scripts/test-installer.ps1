@@ -63,7 +63,19 @@ public static class KzStack {
         Write-Host "        its setup log:"
         Get-Content (Join-Path $testTmp 'kinoz-setup.log') -Tail 40 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "        $_" }
         Get-ChildItem $testTmp -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "        in test folder: $($_.Name)" }
+        $files = @(); try { $files = @($p.Modules | ForEach-Object { $_.FileName }) } catch {}
+        Write-Host "        modules: $((($files | ForEach-Object { Split-Path -Leaf $_ }) -join ' '))"
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        # does loading any one of those libraries alone hang? (each in its own process, 12 s at most)
+        try {
+        $pw = (Get-Process -Id $PID).Path
+        foreach ($f in ($files | Where-Object { $_ -and ((Split-Path -Leaf $_) -notmatch '^(ntdll|kernel32|KERNELBASE|kinoz)') })) {
+            $cmd = "[void][Runtime.InteropServices.NativeLibrary]::Load('$f')"
+            $q = Start-Process -FilePath $pw -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -WindowStyle Hidden
+            if (-not $q.WaitForExit(12000)) { Write-Host "        PROBE HANG: loading $f alone does not return"; Stop-Process -Id $q.Id -Force -ErrorAction SilentlyContinue }
+        }
+        } catch { Write-Host "        probe failed: $_" }
+        Write-Host "        probe finished"
         throw "$(Split-Path -Leaf $file) hung"
     }
     return $p
