@@ -91,6 +91,21 @@ public static class KzStack {
                 @{ n = 'minimal platform forced'; f = $file; a = @('--doctor-text'); st = 'Hidden'; env = @{ QT_QPA_PLATFORM = 'minimal' } },
                 @{ n = 'with the silent/off-screen test switches'; f = $file; a = @('--doctor-text'); st = 'Hidden'; env = @{ KINOZ_SILENT = '1'; KINOZ_OFFSCREEN = '1' } }
             )
+            # and the last release, installed the normal way on this disposable machine: does that kinoz start here?
+            try {
+                $old = Join-Path $env:RUNNER_TEMP 'kz-040-setup.exe'
+                Invoke-WebRequest -Uri 'https://github.com/p4inz-code/kinoz/releases/download/v0.4.0/kinoz-Setup-0.4.0.exe' -OutFile $old -TimeoutSec 120
+                $dest = Join-Path $env:RUNNER_TEMP 'kz-040'
+                $i = Start-Process -FilePath $old -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$dest`"") -PassThru
+                if (-not $i.WaitForExit(240000)) { Write-Host "          0.4.0 setup: STILL RUNNING after 240 s"; Stop-Process -Id $i.Id -Force -ErrorAction SilentlyContinue }
+                else { Write-Host "          0.4.0 setup: ended, exit code $($i.ExitCode), kinoz.exe there: $(Test-Path (Join-Path $dest 'kinoz.exe'))" }
+                if (Test-Path (Join-Path $dest 'kinoz.exe')) {
+                    $q = Start-Process -FilePath (Join-Path $dest 'kinoz.exe') -ArgumentList @('--doctor-text') -PassThru -WindowStyle Hidden
+                    $done = $q.WaitForExit(30000)
+                    Write-Host "          release 0.4.0 started the same way: $(if ($done) { "ended, exit code $($q.ExitCode)" } else { 'STILL STUCK' })"
+                    if (-not $done) { Stop-Process -Id $q.Id -Force -ErrorAction SilentlyContinue }
+                }
+            } catch { Write-Host "          0.4.0 experiment failed: $_" }
             foreach ($t in $tests) {
                 foreach ($k in $t.env.Keys) { Set-Item "Env:$k" $t.env[$k] }
                 $env:KINOZ_BREADCRUMB = Join-Path $Work 'bc-exp.txt'; Remove-Item $env:KINOZ_BREADCRUMB -ErrorAction SilentlyContinue
