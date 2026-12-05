@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Atharva Patil, P4inz Interactive Labs. Free software: see LICENSE and ADDITIONAL_TERMS.md (the credit must be kept).
 #include "core/Doctor.h"
 #include "installer/Installer.h"
+#include "core/Breadcrumb.h"
 #include "core/Log.h"
 
 #ifndef Q_OS_WIN
@@ -1142,6 +1143,7 @@ bool wanted(const QStringList& args) {
 }
 
 int run(const QStringList& args) {
+    breadcrumb("setup: run starts");
     const bool silent = args.contains(QStringLiteral("--silent"));
     if (!silent) { Theme::i().loadFonts(); Theme::i().setMotionMode(0); }     // a silent setup has no window, so it does not touch fonts or graphics
     const bool noLaunch = args.contains(QStringLiteral("--no-launch"));
@@ -1153,6 +1155,7 @@ int run(const QStringList& args) {
         g_testRoot = name;
         g_testDir = QDir::tempPath() + "/kinoz-test-" + name;
     }
+    breadcrumb("setup: options read");
     const QString payload = !arg("--payload").isEmpty() ? QDir::cleanPath(arg("--payload")) : (installerMode ? QCoreApplication::applicationDirPath() : QString());
     logLine(QStringLiteral("--- kinoz setup %1: %2").arg(kVersion, args.join(' ')));
 
@@ -1211,7 +1214,8 @@ int run(const QStringList& args) {
         if (uninstall) { o.deleteData = args.contains(QStringLiteral("--delete-data")); err = uninstallJob(o, none); }
         else if (args.contains(QStringLiteral("--doctor"))) { const QString d = installedDir(); applyFixes(runDoctor(d, payload), d, payload); }
         else {
-            err = installJob(o, payload, none);
+            breadcrumb("setup: install job starts");
+        err = installJob(o, payload, none);
             if (err.isEmpty() && o.launch) QProcess::startDetached(QDir::cleanPath(g_lastDest + "/kinoz.exe"), {});
         }
         int code = err.isEmpty() ? 0 : 1;

@@ -32,6 +32,7 @@ function DumpEvents {
 }
 # Runs a program and waits for it, but never forever: a hang is a failure with the setup log attached, not a stuck build.
 function RunProc($file, $argList, [int]$limit = 60, $style = 'Hidden') {
+    $env:KINOZ_BREADCRUMB = Join-Path $Work 'breadcrumb.txt'; Remove-Item $env:KINOZ_BREADCRUMB -ErrorAction SilentlyContinue
     $p = Start-Process -FilePath $file -ArgumentList $argList -PassThru -WindowStyle $style
     if (-not $p.WaitForExit($limit * 1000)) {
         Write-Host "  HANG  $(Split-Path -Leaf $file) did not finish in $limit s"
@@ -73,6 +74,7 @@ public static class KzStack {
         Write-Host "        its setup log:"
         Get-Content (Join-Path $testTmp 'kinoz-setup.log') -Tail 40 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "        $_" }
         Get-ChildItem $testTmp -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "        in test folder: $($_.Name)" }
+        Write-Host "        trail: $(if (Test-Path $env:KINOZ_BREADCRUMB) { (Get-Content $env:KINOZ_BREADCRUMB) -join ' | ' } else { '(no line written: it never reached the first line)' })"
         DumpEvents
         Write-Host "        error reporting processes: $((Get-Process -Name WerFault, WerFaultSecure -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ', ')"
         $files = @(); try { $files = @($p.Modules | ForEach-Object { $_.FileName }) } catch {}

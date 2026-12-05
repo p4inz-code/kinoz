@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Atharva Patil, P4inz Interactive Labs. Free software: see LICENSE and ADDITIONAL_TERMS.md (the credit must be kept).
 #include "core/Doctor.h"
 #include "core/JsonStore.h"
+#include "core/Breadcrumb.h"
 #include "core/Log.h"
 #include "core/SafeMode.h"
 #include "core/Paths.h"
@@ -70,7 +71,10 @@ private:
     bool m_timer = false;
 };
 
+namespace { const int g_staticInitMark = (breadcrumb("static initialisation done"), 0); }
+
 int main(int argc, char** argv) {
+    breadcrumb("main starts");
 #ifdef Q_OS_WIN
     // Libraries are only ever loaded from kinoz's own folder and System32 (blocks "DLL planting" from the current directory or PATH).
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -82,6 +86,7 @@ int main(int argc, char** argv) {
         SetProcessMitigationPolicy(ProcessImageLoadPolicy, &ilp, sizeof ilp);     // a refusal (older Windows) is fine
     }
 #endif
+    breadcrumb("windows hardening done");
     QSurfaceFormat fmt;
     fmt.setVersion(3, 3);
     fmt.setProfile(QSurfaceFormat::CoreProfile);
@@ -109,7 +114,9 @@ int main(int argc, char** argv) {
         if (silentSetup) qputenv("QT_QPA_PLATFORM", "minimal");
     }
 #endif
+    breadcrumb("before QApplication");
     QApplication app(argc, argv);
+    breadcrumb("QApplication created");
 #ifdef Q_OS_WIN
     if (silentSetup) qunsetenv("QT_QPA_PLATFORM");
 #endif
@@ -122,6 +129,7 @@ int main(int argc, char** argv) {
 #ifdef Q_OS_LINUX
     QGuiApplication::setDesktopFileName(QStringLiteral("kinoz"));      // lets Wayland and the shell match the window to kinoz.desktop (icon, name)
 #endif
+    breadcrumb("starting setup code");
     if (Installer::wanted(app.arguments())) return Installer::run(app.arguments());      // our own setup wizard
 #ifdef Q_OS_WIN
     SetCurrentProcessExplicitAppUserModelID(L"P4inz.kinoz");           // same identity as the Start Menu shortcut: one taskbar button, pins keep working
