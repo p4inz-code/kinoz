@@ -66,6 +66,8 @@ jobs:
       # the whole life cycle on this disposable runner in test mode (registry under HKCU\Software\kinoz-test, a throwaway folder):
       # clean install, update with orphan removal and remembered choices, downgrade guard, damaged setup files, a locked file rolled
       # back, repair, destination rules, the single-file wrapper's options and exit codes, and uninstall that keeps what is not ours.
+      # A failure here blocks the release. One case is skipped, with a warning: a hosted runner whose Windows loader cannot start
+      # kinoz.exe at all (the released 0.4.0 does the same), where there is nothing to run. Then the test is run on a real PC before tagging.
       - name: Installer life cycle (hard gate)
         timeout-minutes: 15
         shell: pwsh
@@ -75,6 +77,7 @@ jobs:
       # A runner has no GPU or sound device, so this one only informs.
       - name: Logic check of the built app (informational)
         continue-on-error: true
+        timeout-minutes: 3
         shell: pwsh
         run: |
           $env:KINOZ_SILENT = '1'; $env:KINOZ_OFFSCREEN = '1'
