@@ -17,9 +17,19 @@ $name = 'itest' + [guid]::NewGuid().ToString('N').Substring(0, 6)
 $regRoot = "HKCU:\Software\kinoz-test\$name"
 $testTmp = Join-Path ([IO.Path]::GetTempPath()) "kinoz-test-$name"
 $uninstKey = "$regRoot\Software\Microsoft\Windows\CurrentVersion\Uninstall\kinoz"
+if ($env:GITHUB_ACTIONS -eq 'true') {      # a disposable build machine: a crash must end the process at once, not wait for the error-reporting dialog
+    New-Item -Path 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting' -Force | Out-Null
+    Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting' -Name DontShowUI -Value 1 -Type DWord
+    Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting' -Name Disabled -Value 1 -Type DWord
+    New-Item -Path 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting\Consent' -Force | Out-Null
+    Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting' -Name DefaultConsent -Value 1 -Type DWord
+}
 $fails = New-Object System.Collections.ArrayList
 $n = 0
 function Check($ok, $what) { $script:n++; if ($ok) { "  ok   $what" } else { "  FAIL $what"; [void]$fails.Add($what) } }
+function DumpEvents {
+    try { Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-15) } -ErrorAction Stop | Where-Object { $_.Message -match 'kinoz' } | Select-Object -First 6 | ForEach-Object { Write-Host "        event: $($_.ProviderName) $($_.Id): $(($_.Message -replace '\s+', ' ').Substring(0, [Math]::Min(500, $_.Message.Length)))" } } catch { Write-Host "        no event log: $_" }
+}
 # Runs a program and waits for it, but never forever: a hang is a failure with the setup log attached, not a stuck build.
 function RunProc($file, $argList, [int]$limit = 60, $style = 'Hidden') {
     $p = Start-Process -FilePath $file -ArgumentList $argList -PassThru -WindowStyle $style
@@ -63,19 +73,11 @@ public static class KzStack {
         Write-Host "        its setup log:"
         Get-Content (Join-Path $testTmp 'kinoz-setup.log') -Tail 40 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "        $_" }
         Get-ChildItem $testTmp -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "        in test folder: $($_.Name)" }
+        DumpEvents
+        Write-Host "        error reporting processes: $((Get-Process -Name WerFault, WerFaultSecure -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ', ')"
         $files = @(); try { $files = @($p.Modules | ForEach-Object { $_.FileName }) } catch {}
         Write-Host "        modules: $((($files | ForEach-Object { Split-Path -Leaf $_ }) -join ' '))"
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-        # does loading any one of those libraries alone hang? (each in its own process, 12 s at most)
-        try {
-        $pw = (Get-Process -Id $PID).Path
-        foreach ($f in ($files | Where-Object { $_ -and ((Split-Path -Leaf $_) -notmatch '^(ntdll|kernel32|KERNELBASE|kinoz)') })) {
-            $cmd = "[void][Runtime.InteropServices.NativeLibrary]::Load('$f')"
-            $q = Start-Process -FilePath $pw -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -WindowStyle Hidden
-            if (-not $q.WaitForExit(12000)) { Write-Host "        PROBE HANG: loading $f alone does not return"; Stop-Process -Id $q.Id -Force -ErrorAction SilentlyContinue }
-        }
-        } catch { Write-Host "        probe failed: $_" }
-        Write-Host "        probe finished"
         throw "$(Split-Path -Leaf $file) hung"
     }
     return $p
@@ -84,6 +86,7 @@ function Setup([string[]]$a) {
     $rf = Join-Path $Work 'result.json'
     Remove-Item $rf -ErrorAction SilentlyContinue
     $p = RunProc $exe (@('--installer', '--silent', '--test-root', $name, '--result-file', "`"$rf`"") + $a)
+    if ($p.ExitCode -lt 0) { Write-Host "  CRASH kinoz.exe ended with exit code $($p.ExitCode) (0x$('{0:X}' -f $p.ExitCode))"; DumpEvents }
     $r = $null; if (Test-Path $rf) { $r = Get-Content $rf -Raw | ConvertFrom-Json }
     return [pscustomobject]@{ Code = $p.ExitCode; Result = $r }
 }
