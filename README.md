@@ -32,9 +32,9 @@ Take the file for your system from the [latest release](https://github.com/p4inz
 
 - Windows 11 (10 should work): `kinoz-Setup-<version>.exe`. Run it. It installs for your user only, needs no administrator rights, and picks an internal drive other than `C:` by default. kinoz carries its own Visual C++ runtime, so there is nothing else to install. A script can run it silently, for example `kinoz-Setup-<version>.exe /SILENT /DIR="D:\Programs\kinoz" /NOLAUNCH=1`.
 - macOS on Apple Silicon: `kinoz-<version>-macos.dmg`. Open it and drag kinoz to Applications.
-- macOS on an Intel Mac: `kinoz-<version>-macos-intel.dmg` (new; CI builds it, nobody has run it on a real Intel Mac yet, so it is attached to a release only when its build worked).
+- macOS on an Intel Mac: there are no new builds. The last one is in [0.5.0](https://github.com/p4inz-code/kinoz/releases/tag/v0.5.0).
 - Linux on x86-64: `kinoz-<version>-x86_64.AppImage`. Run `chmod +x` on it, then run it.
-- Linux on ARM (a Raspberry Pi 5, ARM laptops): `kinoz-<version>-aarch64.AppImage` (new, same caveat as the Intel Mac build).
+- Linux on ARM (a Raspberry Pi 5, ARM laptops): `kinoz-<version>-aarch64.AppImage` (new; CI builds it and nobody has run it on real ARM hardware yet, so it is attached to a release only when its build worked).
 
 > **Status: 0.5, usable every day on Windows.** Windows is the one I test hardest, with an automated self-test of about 150 checks, a speed benchmark, and a test that installs, updates, repairs and uninstalls kinoz on a clean machine before every release. The macOS and Linux builds come from CI, which builds them and runs a smoke test, but I haven't used them on real machines yet, so expect rough edges there. What's missing is listed in [Known issues](docs/KNOWN_ISSUES.md) and the [roadmap](ROADMAP.md).
 >

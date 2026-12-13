@@ -92,15 +92,9 @@ jobs:
           path: dist/installer/*
 
   macos:
-    # Apple Silicon is part of every release. The Intel build is best effort: if it fails, the release still goes out without it.
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { runner: macos-latest, tag: macos, optional: false }
-          - { runner: macos-15-intel, tag: macos-intel, optional: true }
-    runs-on: ${{ matrix.runner }}
-    continue-on-error: ${{ matrix.optional }}
+    # Apple Silicon only. Intel Macs were dropped after 0.5.0: Homebrew stopped shipping ready-made Intel packages, so that
+    # build compiled everything from source for about two hours, failed, and held up every release while it did.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: jurplel/install-qt-action@v4
@@ -132,11 +126,11 @@ jobs:
           dylibbundler -od -b -x kinoz.app/Contents/MacOS/kinoz -d kinoz.app/Contents/Frameworks -p @executable_path/../Frameworks
           macdeployqt kinoz.app -dmg
           mkdir -p ../out
-          mv kinoz.dmg ../out/kinoz-${APP_VERSION}-${{ matrix.tag }}.dmg
-          cd ../out && shasum -a 256 kinoz-${APP_VERSION}-${{ matrix.tag }}.dmg > kinoz-${APP_VERSION}-${{ matrix.tag }}.dmg.sha256
+          mv kinoz.dmg ../out/kinoz-${APP_VERSION}-macos.dmg
+          cd ../out && shasum -a 256 kinoz-${APP_VERSION}-macos.dmg > kinoz-${APP_VERSION}-macos.dmg.sha256
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.tag }}
+          name: macos
           path: dist/out/*
 
   linux:
@@ -309,7 +303,7 @@ jobs:
           v="${GITHUB_REF_NAME#v}"
           names=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
           echo "$names"
-          echo "(the Intel Mac and ARM Linux files are best effort: they are attached only if their build succeeded)"
+          echo "(the ARM Linux files are best effort: they are attached only if their build succeeded)"
           for f in "kinoz-Setup-$v.exe" "kinoz-$v-macos.dmg" "kinoz-$v-x86_64.AppImage"; do
             for n in "$f" "$f.sha256"; do
               echo "$names" | grep -qx "$n" || { echo "::error::release is missing $n"; exit 1; }

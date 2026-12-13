@@ -8,7 +8,7 @@ What's planned, in rough order. Nothing here is a promise or a date.
 - Updates that download in the background, ask "Restart now / Later", and install on the next launch if you pick Later.
 - Safe mode after two abnormal exits; a self-drawn setup with a Doctor and full uninstall.
 - One-click in-app updates on every system, a fuller Doctor, logs that survive a crash.
-- Album art in the Music lists, gapless songs, keyboard and screen-reader basics, Intel Mac and ARM Linux builds.
+- Album art in the Music lists, gapless songs, keyboard and screen-reader basics, ARM Linux builds.
 
 **Next**
 - Verify the macOS and Linux builds on real machines and fix what breaks; add macOS Now Playing and Linux MPRIS.
