@@ -14,7 +14,9 @@ public:
     explicit MpvPlayer(QObject* parent = nullptr);
     ~MpvPlayer() override;
 
-    void initAsync(bool hwdec);          // create + initialise on a worker thread; emits ready()
+    // create + initialise on a worker thread; emits ready(). The engine is born with this mute and volume, so there is
+    // never a moment of sound when the last session ended muted.
+    void initAsync(bool hwdec, bool startMuted = false, double startVolume = 100);
     bool isReady() const { return m_ready; }
     mpv_handle* handle() const { return m_h; }
 
@@ -33,7 +35,8 @@ public:
     void seekRelative(double sec);
     void setPause(bool p) { setProp("pause", p); }
     void setVolume(double v) { m_volume = v; setProp("volume", v); }
-    void setMute(bool m) { setProp("mute", m); }
+    // The mute is what the user chose: muted() answers with it at once (no waiting for the engine), and the engine is held to it.
+    void setMute(bool m) { const bool changed = m != m_muted; m_muted = m; setProp("mute", m); if (changed) emit muteChanged(m); }
     void setSpeed(double s) { m_speed = s; setProp("speed", s); }
     void frameStep(bool back);
 

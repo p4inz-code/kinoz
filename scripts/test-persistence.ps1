@@ -42,6 +42,19 @@ try {
     Check ((LogText) -match 'check after the first file loaded: saved=muted, engine=muted') "it starts muted even with Clean identity on close"
     Quit-Kinoz $c
     Check ((Prop (Settings) 'muted') -eq $true) "the mute is still saved after a close that cleans the history"
+    "flow 4: press M three times quickly and close at once, several times over"
+    foreach ($round in 1..3) {
+        $d = Start-Kinoz
+        & $Exe "--action=mute" | Out-Null; Start-Sleep -Milliseconds 120          # was muted: now sound
+        & $Exe "--action=mute" | Out-Null; Start-Sleep -Milliseconds 120          # muted
+        & $Exe "--action=mute" | Out-Null; Start-Sleep -Milliseconds 120          # sound
+        & $Exe "--action=mute" | Out-Null                                         # muted: the state left behind
+        Quit-Kinoz $d
+        Check ((Prop (Settings) 'muted') -eq $true) "round ${round}: left muted, so it is saved as muted"
+    }
+    $e = Start-Kinoz
+    Check (([regex]::Matches((LogText), 'check after the first file loaded: saved=muted, engine=muted')).Count -ge 1 -and (LogText) -notmatch 'saved mute was not in effect') "the next start is muted from the first moment, with nothing to repair"
+    Quit-Kinoz $e
 }
 finally {
     Get-Process -Name kinoz -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | ForEach-Object { try { $_.Kill() } catch {} }

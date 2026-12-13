@@ -47,12 +47,16 @@ MpvPlayer::~MpvPlayer() {
     }
 }
 
-void MpvPlayer::initAsync(bool hwdec) {
-    auto fut = QtConcurrent::run([this, hwdec]() -> mpv_handle* {
+void MpvPlayer::initAsync(bool hwdec, bool startMuted, double startVolume) {
+    m_muted = startMuted;
+    m_volume = startVolume;
+    auto fut = QtConcurrent::run([this, hwdec, startMuted, startVolume]() -> mpv_handle* {
         mpv_handle* h = mpv_create();
         if (!h) return nullptr;
         auto opt = [&](const char* k, const char* v) { return mpv_set_option_string(h, k, v); };
         opt("config", "no");
+        opt("mute", startMuted ? "yes" : "no");
+        opt("volume", QByteArray::number(startVolume, 'f', 2).constData());
         opt("vo", "libmpv");
         opt("idle", "yes");
         opt("keep-open", "yes");
@@ -176,7 +180,7 @@ void MpvPlayer::handleProp(mpv_event_property* ep) {
     else if (!std::strcmp(n, "duration")) { m_dur = isD() ? *static_cast<double*>(ep->data) : 0; emit durationChanged(m_dur); }
     else if (!std::strcmp(n, "pause") && isF()) { m_paused = *static_cast<int*>(ep->data); emit pauseChanged(m_paused); }
     else if (!std::strcmp(n, "volume") && isD()) { m_volume = *static_cast<double*>(ep->data); emit volumeChanged(m_volume); }
-    else if (!std::strcmp(n, "mute") && isF()) { m_muted = *static_cast<int*>(ep->data); emit muteChanged(m_muted); }
+    else if (!std::strcmp(n, "mute") && isF()) { if (bool(*static_cast<int*>(ep->data)) != m_muted) setProp("mute", m_muted); }   // an older or stray state: put the chosen one back
     else if (!std::strcmp(n, "speed") && isD()) { m_speed = *static_cast<double*>(ep->data); emit speedChanged(m_speed); }
     else if (!std::strcmp(n, "eof-reached")) {
         const bool e = isF() && *static_cast<int*>(ep->data);

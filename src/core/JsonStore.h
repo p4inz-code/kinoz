@@ -23,6 +23,7 @@ public:
     bool has(const QString& key) const { return m_obj.contains(key); }
     QJsonObject object() const { return m_obj; }
     void flush();
+    void flushSoon() { m_timer.stop(); flushImpl(false); }   // write now, on the writer thread: the UI never waits for the disk
     void setReadOnly(bool r) { m_readOnly = r; }     // extra windows never overwrite the main window's settings
     bool readOnly() const { return m_readOnly; }
     bool recoveredFromBackup() const { return m_recovered; }   // the file was damaged and the previous start's copy was restored

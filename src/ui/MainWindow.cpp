@@ -193,15 +193,15 @@ MainWindow::MainWindow(JsonStore* settings, JsonStore* resume) : QWidget(nullptr
     connect(&m_geoTimer, &QTimer::timeout, this, &MainWindow::saveGeometryNow);
     qApp->installEventFilter(this);
 
-    m_mpv->initAsync(m_ctl->decodeMode() != 2);
+    // The last session ended muted: the engine is created muted, and the controls show it from the first frame.
+    const bool startMuted = m_set->flag("rememberMute", true) && m_set->flag("muted", false);
+    m_muteVerify = startMuted;
+    Log::info("mute", QStringLiteral("start: remember=%1 saved=%2").arg(m_set->flag("rememberMute", true) ? "on" : "off").arg(m_set->flag("muted", false) ? "muted" : "not muted"));
+    m_mpv->initAsync(m_ctl->decodeMode() != 2, startMuted, m_set->num("volume", 80));
     connect(m_mpv, &MpvPlayer::ready, this, [this] {
-        m_mpv->setVolume(m_set->num("volume", 80));
+        m_mpv->setVolume(m_mpv->volume());                                        // anything chosen while the engine was starting
+        m_mpv->setMute(m_mpv->muted());
         Log::info("engine", QStringLiteral("libmpv %1 ready").arg(m_mpv->getProp("mpv-version").toString()));
-        const bool wantMute = m_set->flag("rememberMute", true) && m_set->flag("muted", false);
-        Log::info("mute", QStringLiteral("start: remember=%1 saved=%2").arg(m_set->flag("rememberMute", true) ? "on" : "off").arg(m_set->flag("muted", false) ? "muted" : "not muted"));
-        if (wantMute) m_mpv->setMute(true);                                       // the last session ended muted
-        m_muteRestored = true;
-        m_muteVerify = wantMute;                                                  // the engine can reset it while the first file loads: look again then
         refreshChrome();
         QTimer::singleShot(2500, this, [this] { checkSetupResult(); });
         if (!m_pendingOpen.isEmpty()) { const auto p = m_pendingOpen; m_pendingOpen.clear(); m_ctl->open(p); }
@@ -356,11 +356,10 @@ void MainWindow::wireController() {
     connect(m_mpv, &MpvPlayer::pauseChanged, this, [this](bool) { refreshChrome(); poke(); });
     connect(m_mpv, &MpvPlayer::volumeChanged, this, [this](double) { refreshChrome(); });
     connect(m_mpv, &MpvPlayer::muteChanged, this, [this](bool on) {
-        // Remember the mute state for the next start. Not before the saved state has been applied (the engine
-        // reports "not muted" once at startup), and Clean identity clears it again.
-        if (m_muteRestored && m_set->flag("rememberMute", true)) {
+        // Remember the mute state for the next start. This runs the moment the user changes it, not when the engine answers.
+        if (m_set->flag("rememberMute", true)) {
             if (on) m_set->set("muted", true); else m_set->remove("muted");
-            m_set->flush();                                                       // a rare, tiny write: never lost to a crash or a killed process
+            m_set->flushSoon();                                                   // on disk within milliseconds, without the window waiting
             Log::info("mute", QStringLiteral("changed to %1 and saved").arg(on ? "muted" : "not muted"));
         }
         refreshChrome();
@@ -1242,7 +1241,7 @@ void MainWindow::logicTick() {
     if (!m_mpv->isReady()) return;
     auto once = [this](const char* id, const QString& msg) { if (m_logicSeen.contains(QString::fromLatin1(id))) return; m_logicSeen.insert(QString::fromLatin1(id)); Log::warn("logic", msg); };
     const bool wantMute = m_set->flag("rememberMute", true) && m_set->flag("muted", false);
-    if (m_muteRestored && wantMute != m_mpv->muted() && m_set->flag("rememberMute", true))
+    if (wantMute != m_mpv->muted() && m_set->flag("rememberMute", true))
         once("mute-mismatch", QStringLiteral("saved mute (%1) and engine mute (%2) disagree").arg(wantMute ? "muted" : "not muted", m_mpv->muted() ? "muted" : "not muted"));
     const double v = m_mpv->volume();
     if (v < -0.5 || v > 130.5) once("volume-range", QStringLiteral("volume %1 is outside 0..130").arg(v));
@@ -1278,10 +1277,11 @@ void MainWindow::checkSetupResult() {
 
 void MainWindow::verifyMute(const char* why) {
     const bool want = m_set->flag("rememberMute", true) && m_set->flag("muted", false);
-    if (want && !m_mpv->muted()) {
+    const bool engine = m_mpv->getProp("mute").toBool();                           // the engine's own answer, not our copy of it
+    if (want && !engine) {
         Log::warn("mute", QStringLiteral("saved mute was not in effect %1; applying it again").arg(QString::fromLatin1(why)));
         m_mpv->setMute(true);
-    } else Log::info("mute", QStringLiteral("check %1: saved=%2, engine=%3").arg(QString::fromLatin1(why), want ? "muted" : "not muted", m_mpv->muted() ? "muted" : "not muted"));
+    } else Log::info("mute", QStringLiteral("check %1: saved=%2, engine=%3").arg(QString::fromLatin1(why), want ? "muted" : "not muted", engine ? "muted" : "not muted"));
 }
 
 // Like Tor's "new identity": forgets what you played and where you looked. Your folders, settings, playlists and saved frames stay.
@@ -1844,7 +1844,7 @@ void MainWindow::runSelfTest() {
     S("shot 1", [this] { poke(); }, [this] { return grab().save(Paths::logsDir() + "/shot-1.png"); }, 700);
     S("queue tab", [this] { doAction("queue"); }, [this] { return m_ctl->queue()->rowCount() > 0; }, 400);
     S("library search box", [this] { doAction("search"); }, [this] { return m_side->isVisible(); }, 300);
-    S("index builds for palette", [this] { m_index->rebuild({QFileInfo(m_ctl->path()).absolutePath()}); }, [this] { return m_index->count() > 3 && !m_index->search("brush", 5).isEmpty(); }, 2500);
+    S("index builds for palette", [this] { m_index->rebuild({QFileInfo(m_ctl->path()).absolutePath()}); }, [this] { return m_index->count() > 3 && !m_index->search(QFileInfo(m_ctl->path()).completeBaseName(), 5).isEmpty(); }, 2500);
     S("palette opens", [this] { doAction("palette"); }, [this] { return m_palette->isOpen(); });
     S("shot 3", [this] { poke(); }, [this] { return grab().save(Paths::logsDir() + "/shot-3.png"); }, 700);
     S("palette closes (esc)", [this] { doAction("escape"); }, [this] { return !m_palette->isOpen(); });
@@ -2253,6 +2253,18 @@ void MainWindow::runSelfTest() {
           [this] { QFile f(Paths::dataDir() + QStringLiteral("/settings.json")); return f.open(QIODevice::ReadOnly) && QJsonDocument::fromJson(f.readAll()).object().value("muted").toBool() && m_mpv->muted(); }, 600);
         S("unmute reaches the disk at once", [this] { doAction("mute"); },
           [this] { QFile f(Paths::dataDir() + QStringLiteral("/settings.json")); return f.open(QIODevice::ReadOnly) && !QJsonDocument::fromJson(f.readAll()).object().contains("muted") && !m_mpv->muted(); }, 600);
+        S("mute: three fast presses end muted, saved at once, without waiting for the engine", [this] {
+            doAction("mute"); doAction("mute"); doAction("mute");
+            m_selfOk = m_mpv->muted() && m_set->flag("muted", false);                     // known immediately, no events needed
+        }, [this] { return m_selfOk && m_mpv->muted() && m_mpv->getProp("mute").toBool(); }, 600);
+        S("mute: an engine that drifts is put back to what was chosen", [this] { m_mpv->setProp("mute", false); },
+          [this] { return m_mpv->muted() && m_mpv->getProp("mute").toBool() && m_set->flag("muted", false); }, 600);
+        S("mute: pressing it never stalls the window", [this] {
+            QElapsedTimer t; t.start();
+            for (int i = 0; i < 40; ++i) doAction("mute");                                 // an even number: ends where it started
+            m_selfOk = t.elapsed() < 200;                                                  // under 5 ms a press, disk and engine included
+        }, [this] { return m_selfOk && m_mpv->muted(); }, 600);
+        S("mute: off again", [this] { doAction("mute"); }, [this] { return !m_mpv->muted() && !m_mpv->getProp("mute").toBool() && !m_set->has("muted"); }, 600);
         S("logic watchdog: a disagreement is reported once, not every two seconds", [this] {
             m_set->set("rememberMute", true); m_set->set("muted", true);                  // saved: muted, engine: not muted
             m_logicSeen.clear(); logicTick(); m_selfPos = m_logicSeen.size(); logicTick(); logicTick();

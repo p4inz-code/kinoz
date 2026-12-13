@@ -2,6 +2,12 @@
 
 All notable changes. Dates are release dates.
 
+## 0.5.1 — remember mute, without any delay
+- **Left muted, starts muted.** The engine is now created muted, so not even the first moment of a file is heard. Before, it started with sound and was muted a moment later.
+- **Pressing M never waits.** The icon changes and the choice is recorded the moment you press, and the file is written in the background. Before, each press wrote to disk while the window waited.
+- **Fast presses are never lost.** Pressing M several times quickly always ends in the state you left, and an engine that drifts is put back.
+- If you are coming from 0.4.0 with "Clean identity when kinoz closes" on, press M once after updating: the old version deletes the saved mute as it closes for the update.
+
 ## 0.5.0 — a stronger setup, and a Doctor that checks logic
 - **Setup never half-installs.** It checks every file it carries against the list made at build time, copies the new files to a side folder (`.kz-stage`) and checks them again, and only then swaps them in, keeping the old ones aside until all are in place. A failure puts everything back. Before, files were replaced one by one while copying.
 - **Updates keep your choices.** The right-click menu, "Open with" and desktop shortcut choices from the first setup are remembered. Before, every silent update registered the defaults again.

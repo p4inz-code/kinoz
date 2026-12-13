@@ -4,7 +4,7 @@
 ; Exit code: 0 done, 1 failed, 2 another setup is running, 3 a newer kinoz is already installed, 5 could not unpack.
 ;   Build: scripts\release.ps1   (creates dist\payload.zip first, see scripts\make-payload.ps1)
 #define AppName "kinoz"
-#define AppVer "0.5.0"
+#define AppVer "0.5.1"
 
 [Setup]
 AppId={{B3E1D3A8-5C2F-4F1E-9B6A-7D2C4E8A1F90}
