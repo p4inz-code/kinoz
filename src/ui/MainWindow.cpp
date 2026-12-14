@@ -1233,7 +1233,9 @@ void MainWindow::trashFiles(const QStringList& files) {
 // ---------------- privacy: wipe history, private mode, clean identity ----------------
 void MainWindow::wipeLogs() {
     // Everything in the logs folder except the log that is open right now (it is replaced at the next start anyway).
-    for (const QFileInfo& f : QDir(Paths::logsDir()).entryInfoList(QDir::Files)) if (f.fileName() != QLatin1String("app.log")) QFile::remove(f.absoluteFilePath());
+    // While the self-test runs, its report is open too: Windows refuses to delete an open file, macOS and Linux delete it, and the report is lost.
+    for (const QFileInfo& f : QDir(Paths::logsDir()).entryInfoList(QDir::Files))
+        if (f.fileName() != QLatin1String("app.log") && !(m_selfTest && f.fileName() == QLatin1String("selftest.txt"))) QFile::remove(f.absoluteFilePath());
 }
 
 // Cheap and quiet: a few comparisons every two seconds. When the state disagrees with itself the log says so once per run.

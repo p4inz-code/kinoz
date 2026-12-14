@@ -2,6 +2,9 @@
 
 All notable changes. Dates are release dates.
 
+## Unreleased
+- On macOS and Linux, "Logic check" and the self-test keep their report. The Clean identity step used to delete it while it was being written.
+
 ## 0.5.1 — remember mute, without any delay
 - **Left muted, starts muted.** The engine is now created muted, so not even the first moment of a file is heard. Before, it started with sound and was muted a moment later.
 - **Pressing M never waits.** The icon changes and the choice is recorded the moment you press, and the file is written in the background. Before, each press wrote to disk while the window waited.

@@ -116,9 +116,10 @@ jobs:
         continue-on-error: true       # reports what works on macOS; never blocks a release by itself
         run: |
           brew install ffmpeg
-          ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 -t 12 -pix_fmt yuv420p -c:v libx264 -c:a aac clip.mp4
-          KINOZ_SILENT=1 KINOZ_OFFSCREEN=1 KINOZ_DATA_DIR="$RUNNER_TEMP/kdata" perl -e 'alarm 240; exec @ARGV' dist/app/kinoz.app/Contents/MacOS/kinoz --selftest clip.mp4 || true
-          cat "$RUNNER_TEMP/kdata/logs/selftest.txt" 2>/dev/null | tail -60 || true
+          ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 -t 30 -pix_fmt yuv420p -c:v libx264 -c:a aac clip.mp4
+          mkdir -p clips; for n in Alpha Beta Gamma Delta Epsilon; do cp clip.mp4 "clips/$n clip.mp4"; done    # several steps need more than three files
+          KINOZ_SILENT=1 KINOZ_OFFSCREEN=1 KINOZ_DATA_DIR="$RUNNER_TEMP/kdata" perl -e 'alarm 240; exec @ARGV' dist/app/kinoz.app/Contents/MacOS/kinoz --selftest "clips/Alpha clip.mp4" || echo "self-test exit code $?"
+          grep -E "^(FAIL|DONE)" "$RUNNER_TEMP/kdata/logs/selftest.txt" || echo "::warning::the self-test did not write a finished report"
           echo "--- app.log ---"; tail -30 "$RUNNER_TEMP/kdata/logs/app.log" 2>/dev/null || true
       - name: Package (.dmg)
         run: |
@@ -166,9 +167,10 @@ jobs:
         continue-on-error: true       # reports what works on Linux; never blocks a release by itself
         run: |
           sudo apt-get install -y ffmpeg xvfb libgl1-mesa-dri
-          ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 -t 12 -pix_fmt yuv420p -c:v libx264 -c:a aac clip.mp4
-          LIBGL_ALWAYS_SOFTWARE=1 KINOZ_SILENT=1 KINOZ_DATA_DIR="$RUNNER_TEMP/kdata" timeout 240 xvfb-run -a dist/app/kinoz --selftest clip.mp4 || true
-          cat "$RUNNER_TEMP/kdata/logs/selftest.txt" 2>/dev/null | tail -60 || true
+          ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 -t 30 -pix_fmt yuv420p -c:v libx264 -c:a aac clip.mp4
+          mkdir -p clips; for n in Alpha Beta Gamma Delta Epsilon; do cp clip.mp4 "clips/$n clip.mp4"; done    # several steps need more than three files
+          LIBGL_ALWAYS_SOFTWARE=1 KINOZ_SILENT=1 KINOZ_DATA_DIR="$RUNNER_TEMP/kdata" timeout 240 xvfb-run -a dist/app/kinoz --selftest "clips/Alpha clip.mp4" || echo "self-test exit code $?"
+          grep -E "^(FAIL|DONE)" "$RUNNER_TEMP/kdata/logs/selftest.txt" || echo "::warning::the self-test did not write a finished report"
           echo "--- app.log ---"; tail -30 "$RUNNER_TEMP/kdata/logs/app.log" 2>/dev/null || true
       - name: Persistence test (mute and saved state across real restarts, informational)
         continue-on-error: true
