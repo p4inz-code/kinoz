@@ -3,7 +3,7 @@
 #include "library/Playlists.h"
 #include "core/Paths.h"
 #include "media/MediaKind.h"
-#include <QCollator>
+#include "core/NaturalOrder.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -36,7 +36,7 @@ bool exists(const QString& name) { return QFileInfo::exists(fileFor(name)); }
 QStringList names() {
     QStringList out;
     for (const QFileInfo& fi : QDir(dir()).entryInfoList({QStringLiteral("*.m3u8")}, QDir::Files)) out << fi.completeBaseName();
-    QCollator col; col.setNumericMode(true); col.setCaseSensitivity(Qt::CaseInsensitive);
+    const QCollator col = naturalCollator();
     std::sort(out.begin(), out.end(), [&](const QString& a, const QString& b) { return col.compare(a, b) < 0; });
     return out;
 }

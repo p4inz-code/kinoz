@@ -7,7 +7,7 @@
 #include "ui/Theme.h"
 #include "ui/Widgets.h"
 #include "thumbs/ThumbService.h"
-#include <QCollator>
+#include "core/NaturalOrder.h"
 #include <QDir>
 #include <QFileInfo>
 #include <QMap>
@@ -21,7 +21,7 @@ QString fmtDur(double s) {
     return t >= 3600 ? QStringLiteral("%1:%2:%3").arg(t / 3600).arg(t / 60 % 60, 2, 10, QLatin1Char('0')).arg(t % 60, 2, 10, QLatin1Char('0'))
                      : QStringLiteral("%1:%2").arg(t / 60).arg(t % 60, 2, 10, QLatin1Char('0'));
 }
-QCollator& collator() { static QCollator c = [] { QCollator x; x.setNumericMode(true); x.setCaseSensitivity(Qt::CaseInsensitive); return x; }(); return c; }
+QCollator& collator() { static QCollator c = naturalCollator(); return c; }
 QString artistOf(const MusicIndex::Track& t) { const QString k = t.artistKey(); return k.isEmpty() ? QObject::tr("Unknown artist") : k; }
 QString albumOf(const MusicIndex::Track& t) { return t.album.isEmpty() ? QObject::tr("Unknown album") : t.album; }
 bool trackLess(const MusicIndex::Track& a, const MusicIndex::Track& b) {

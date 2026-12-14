@@ -2088,25 +2088,31 @@ void MainWindow::runSelfTest() {
     S("folders: what people paste becomes a path", [] {},
       [] {
           const QString home = QDir::homePath();
+#ifdef Q_OS_WIN
           bool ok = PathInput::normalize(QStringLiteral("\"C:\\Users\\me\\Videos\\Memes\\\"")) == QLatin1String("C:/Users/me/Videos/Memes")
               && PathInput::normalize(QStringLiteral("  'D:/Clips/'  ")) == QLatin1String("D:/Clips")
               && PathInput::normalize(QStringLiteral("file:///C:/Videos/My%20Memes")) == QLatin1String("C:/Videos/My Memes")
               && PathInput::normalize(QStringLiteral("D:")) == QLatin1String("D:/")
-              && PathInput::normalize(QStringLiteral("~/Videos")) == home + QStringLiteral("/Videos")
               && PathInput::normalize(QStringLiteral("\\\\server\\share\\Memes\\")) == QLatin1String("//server/share/Memes")
               && PathInput::normalize(QStringLiteral("\u201CC:\\Clips\u201D")) == QLatin1String("C:/Clips")
-              && PathInput::normalize(QStringLiteral("Videos")).isEmpty() && PathInput::normalize(QStringLiteral("!!!")).isEmpty() && PathInput::normalize(QString()).isEmpty()
-              && PathInput::looksLikePath(QStringLiteral("C:\\Videos")) && PathInput::looksLikePath(QStringLiteral("~/x")) && PathInput::looksLikePath(QStringLiteral("file:///C:/x"))
-              && !PathInput::looksLikePath(QStringLiteral("funny cats")) && !PathInput::looksLikePath(QStringLiteral("meme"));
-#ifdef Q_OS_WIN
-          ok = ok && PathInput::normalize(QStringLiteral("%USERPROFILE%\\Videos")) == QDir::fromNativeSeparators(qEnvironmentVariable("USERPROFILE")) + QStringLiteral("/Videos");
+              && PathInput::normalize(QStringLiteral("%USERPROFILE%\\Videos")) == QDir::fromNativeSeparators(qEnvironmentVariable("USERPROFILE")) + QStringLiteral("/Videos")
+              && PathInput::looksLikePath(QStringLiteral("C:\\Videos")) && PathInput::looksLikePath(QStringLiteral("file:///C:/x"));
+#else
+          bool ok = PathInput::normalize(QStringLiteral("\"/home/me/Videos/Memes/\"")) == QLatin1String("/home/me/Videos/Memes")
+              && PathInput::normalize(QStringLiteral("  '/mnt/Clips/'  ")) == QLatin1String("/mnt/Clips")
+              && PathInput::normalize(QStringLiteral("file:///home/me/My%20Memes")) == QLatin1String("/home/me/My Memes")
+              && PathInput::normalize(QStringLiteral("\u201C/mnt/Clips\u201D")) == QLatin1String("/mnt/Clips")
+              && PathInput::looksLikePath(QStringLiteral("/home/me/Videos")) && PathInput::looksLikePath(QStringLiteral("file:///tmp/x"));
 #endif
+          ok = ok && PathInput::normalize(QStringLiteral("~/Videos")) == home + QStringLiteral("/Videos")
+              && PathInput::normalize(QStringLiteral("Videos")).isEmpty() && PathInput::normalize(QStringLiteral("!!!")).isEmpty() && PathInput::normalize(QString()).isEmpty()
+              && PathInput::looksLikePath(QStringLiteral("~/x")) && !PathInput::looksLikePath(QStringLiteral("funny cats")) && !PathInput::looksLikePath(QStringLiteral("meme"));
           const QString d = Paths::tmpDir();
           const auto items = PathInput::parse(QDir::toNativeSeparators(d) + QStringLiteral("\n\n") + QDir::toNativeSeparators(d) + QStringLiteral("/definitely-missing-folder\nnot a path"));
           ok = ok && items.size() == 3 && items[0].ok() && !items[0].isFile && !items[1].ok() && !items[2].ok();
           return ok;
       }, 20);
-    S("folders: the tree is listed in order, filtered, bounded and counted", [this] {
+    S("folders: the tree is listed in order, filtered, bounded and counted", [this, log] {
         const QString root = Paths::tmpDir() + QStringLiteral("/foldertest");
         QDir(root).removeRecursively();
         auto touch = [&](const QString& rel) { const QString f = root + QLatin1Char('/') + rel; QDir().mkpath(QFileInfo(f).absolutePath()); QFile w(f); w.open(QIODevice::WriteOnly); w.write("x"); };
@@ -2136,6 +2142,7 @@ void MainWindow::runSelfTest() {
         QStringList sh = l; FolderScan::shuffle(sh, 1);
         QStringList a = sh, b = l; a.sort(); b.sort();
         ok = ok && sh.first() == QLatin1String("0") && a == b && sh != l;                                  // every entry once, the first one stays
+        if (!ok) log(QStringLiteral("NOTE  folder order: %1 | counted: %2 | sorting locale: %3").arg(r.files.join(QLatin1Char(' ')).remove(root + QLatin1Char('/')), c.text(), QLocale().name()));
         QDir(root).removeRecursively();
         m_selfOk = ok;
     }, [this] { return m_selfOk; }, 50);

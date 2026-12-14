@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Atharva Patil, P4inz Interactive Labs. Free software: see LICENSE and ADDITIONAL_TERMS.md (the credit must be kept).
 #include "library/FolderScan.h"
 #include "core/JsonStore.h"
-#include <QCollator>
+#include "core/NaturalOrder.h"
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -37,7 +37,7 @@ Options Options::fromJson(const QJsonObject& o) {
 }
 
 namespace {
-QCollator& collator() { static QCollator c = [] { QCollator x; x.setNumericMode(true); x.setCaseSensitivity(Qt::CaseInsensitive); return x; }(); return c; }
+QCollator& collator() { static QCollator c = naturalCollator(); return c; }
 
 // Folders that are never worth walking. Windows and Program Files only count when they sit directly on a drive.
 bool skipDir(const QFileInfo& fi) {

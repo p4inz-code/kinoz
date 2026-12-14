@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Atharva Patil, P4inz Interactive Labs. Free software: see LICENSE and ADDITIONAL_TERMS.md (the credit must be kept).
 #include "library/LibraryModel.h"
-#include <QCollator>
+#include "core/NaturalOrder.h"
 #include <QDir>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -78,7 +78,7 @@ void LibraryModel::setFolder(const QString& dir) {
             } else if (e.name.startsWith('$') || e.name.compare("System Volume Information", Qt::CaseInsensitive) == 0) continue;
             out.push_back(e);
         }
-        QCollator col; col.setNumericMode(true); col.setCaseSensitivity(Qt::CaseInsensitive);
+        const QCollator col = naturalCollator();
         std::sort(out.begin(), out.end(), [&](const Entry& a, const Entry& b) {
             if (a.dir != b.dir) return a.dir;
             return col.compare(a.name, b.name) < 0;

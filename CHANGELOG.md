@@ -4,6 +4,7 @@ All notable changes. Dates are release dates.
 
 ## Unreleased
 - On macOS and Linux, "Logic check" and the self-test keep their report. The Clean identity step used to delete it while it was being written.
+- Names sort by number ("b2" before "b10") on Linux systems set to the plain "C" locale too.
 
 ## 0.5.1 — remember mute, without any delay
 - **Left muted, starts muted.** The engine is now created muted, so not even the first moment of a file is heard. Before, it started with sound and was muted a moment later.

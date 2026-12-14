@@ -5,7 +5,7 @@
 #include "core/Paths.h"
 #include "core/player/MpvPlayer.h"
 #include "library/Playlists.h"
-#include <QCollator>
+#include "core/NaturalOrder.h"
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -27,9 +27,7 @@ QStringList listMedia(const QString& dir, int family) {
         if (family && Media::family(k) != family) continue;
         out << fi.absoluteFilePath();
     }
-    QCollator col;
-    col.setNumericMode(true);
-    col.setCaseSensitivity(Qt::CaseInsensitive);
+    const QCollator col = naturalCollator();
     std::sort(out.begin(), out.end(), [&](const QString& a, const QString& b) { return col.compare(QFileInfo(a).fileName(), QFileInfo(b).fileName()) < 0; });
     return out;
 }

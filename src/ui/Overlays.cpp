@@ -13,7 +13,7 @@
 #include "ui/Widgets.h"
 
 #include <QApplication>
-#include <QCollator>
+#include "core/NaturalOrder.h"
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
@@ -300,7 +300,7 @@ void FolderPicker::rebuildRows() {
         QDir d(m_dir);
         QDir::Filters fl = QDir::Dirs | QDir::NoDotAndDotDot;
         if (m_mode == PickFile) fl |= QDir::Files;
-        QCollator col; col.setNumericMode(true); col.setCaseSensitivity(Qt::CaseInsensitive);
+        const QCollator col = naturalCollator();
         auto list = d.entryInfoList(fl, QDir::NoSort);
         std::sort(list.begin(), list.end(), [&](const QFileInfo& a, const QFileInfo& b) -> bool { if (a.isDir() != b.isDir()) return a.isDir(); return col.compare(a.fileName(), b.fileName()) < 0; });
         for (const QFileInfo& fi : list) {
